@@ -1,6 +1,6 @@
 --[[
     LARP | FISCH PORT
-    Auto Fish + Silent Remote Auto Sell (default 60s, runs alongside Auto Fish) + Fixed Mobile Drag UI.
+    Auto Fish + Silent Remote Auto Sell (default 60s) + Top-Safe Drag UI + Teleport + Webhook.
 ]]
 
 if not game:IsLoaded() then
@@ -451,7 +451,7 @@ local function HookCatchNotifications()
 end
 pcall(HookCatchNotifications)
 
--- ================= SILENT AUTO SELL (KHÔNG TELEPORT, CHẠY SONG SONG AUTO FISH) =================
+-- ================= SILENT AUTO SELL =================
 local function DismissConfirmSaleGui()
     local hidden = false
     for _, gui in ipairs(PlayerGui:GetChildren()) do
@@ -564,7 +564,6 @@ local function setAutoSell(value)
                 waited += 0.5
             end
             if not (IsCurrentRun() and State.AutoSell and State.AutoSellThread == thread) then break end
-            -- Tránh bắn remote ngay giữa lúc đang reel nếu có thể
             local reelWait = 0
             while IsCurrentRun() and State.AutoSell and State.AutoSellThread == thread and reelWait < 2.0 do
                 local reel = modulesOk and ReelController and ReelController.ActiveReel
@@ -1223,8 +1222,9 @@ end
 -- ================= LARP UI =================
 local Main = Make("Frame", {
     Name = "Main",
+    AnchorPoint = Vector2.new(0.5, 0.5),
     Size = UDim2.fromOffset(610, 390),
-    Position = UDim2.new(0.5, -305, 0.5, -195),
+    Position = UDim2.fromScale(0.5, 0.52),
     BackgroundColor3 = Theme.Background,
     BorderSizePixel = 0,
     ClipsDescendants = true,
@@ -1270,7 +1270,6 @@ local function ApplyBackground(rawId, imgTransparency, overlayTransparency)
 end
 
 local Scale = Instance.new("UIScale")
-Scale.Scale = UserInputService.TouchEnabled and 0.82 or 1
 Scale.Parent = Main
 
 local Header = Make("Frame", {
@@ -1789,8 +1788,65 @@ for i, page in ipairs(pages) do
     tabButtons[i] = button
 end
 
--- Drag UI (chuyển sang Offset tuyệt đối để kéo tự do mọi hướng trên mobile, không bị kẹp trôi đáy)
-local dragging, dragStart, startAbsPos = false, nil, nil
+-- Top-Safe Drag UI (không hất lên đỉnh, không bị kẹt kéo)
+local function GetViewportScale()
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    if not UserInputService.TouchEnabled then
+        return 1
+    end
+    local fit = math.min(vp.X / 820, vp.Y / 490)
+    return math.clamp(fit, 0.55, 0.82)
+end
+
+local function GetHeaderScaledHeight()
+    local s = Scale.Scale > 0 and Scale.Scale or 1
+    return Header.Size.Y.Offset * s
+end
+
+local function ClampCenterToSafeArea(centerPos)
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    local s = Scale.Scale > 0 and Scale.Scale or 1
+    local halfW = (Main.Size.X.Offset * s) * 0.5
+    local halfH = (Main.Size.Y.Offset * s) * 0.5
+    local headerH = GetHeaderScaledHeight()
+
+    local minCenterY = math.min(halfH + 12, vp.Y - headerH * 0.5 - 8)
+    local maxCenterY = math.max(minCenterY, vp.Y - headerH * 0.5 - 8)
+
+    local minCenterX = math.min(halfW * 0.5, vp.X * 0.5)
+    local maxCenterX = math.max(vp.X - halfW * 0.5, vp.X * 0.5)
+
+    return Vector2.new(
+        math.clamp(centerPos.X, minCenterX, maxCenterX),
+        math.clamp(centerPos.Y, minCenterY, maxCenterY)
+    )
+end
+
+Scale.Scale = GetViewportScale()
+do
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    local initCenter = ClampCenterToSafeArea(Vector2.new(vp.X * 0.5, vp.Y * 0.52))
+    Main.Position = UDim2.fromOffset(initCenter.X, initCenter.Y)
+end
+
+local function OnViewportChanged()
+    Scale.Scale = GetViewportScale()
+    local currentCenter = Main.AbsolutePosition + (Main.AbsoluteSize * 0.5)
+    local safeCenter = ClampCenterToSafeArea(currentCenter)
+    Main.Position = UDim2.fromOffset(safeCenter.X, safeCenter.Y)
+end
+
+do
+    local cam = workspace.CurrentCamera
+    if cam then
+        connect(cam:GetPropertyChangedSignal("ViewportSize"), OnViewportChanged)
+    end
+end
+
+local dragging, dragStart, startCenter = false, nil, nil
 local function PointInGui(pos, gui)
     if not gui or not gui.Visible then return false end
     local p, s = gui.AbsolutePosition, gui.AbsoluteSize
@@ -1807,35 +1863,25 @@ connect(UserInputService.InputBegan, function(input)
     if PointInGui(pos, Header) then
         dragging = true
         dragStart = Vector2.new(pos.X, pos.Y)
-        startAbsPos = Main.AbsolutePosition
-        Main.Position = UDim2.fromOffset(startAbsPos.X, startAbsPos.Y)
+        startCenter = Main.AbsolutePosition + (Main.AbsoluteSize * 0.5)
     end
 end)
 
 connect(UserInputService.InputChanged, function(input)
-    if not dragging or not dragStart or not startAbsPos then return end
+    if not dragging or not dragStart or not startCenter then return end
     if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then
         return
     end
     local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
-    local targetX = startAbsPos.X + delta.X
-    local targetY = startAbsPos.Y + delta.Y
-    local cam = workspace.CurrentCamera
-    if cam then
-        local vp = cam.ViewportSize
-        local visibleW = Main.AbsoluteSize.X
-        local visibleH = Header.AbsoluteSize.Y * (Scale.Scale > 0 and Scale.Scale or 1)
-        targetX = math.clamp(targetX, -visibleW * 0.75, math.max(0, vp.X - visibleW * 0.25))
-        targetY = math.clamp(targetY, 0, math.max(0, vp.Y - visibleH))
-    end
-    Main.Position = UDim2.fromOffset(targetX, targetY)
+    local target = ClampCenterToSafeArea(startCenter + delta)
+    Main.Position = UDim2.fromOffset(target.X, target.Y)
 end)
 
 connect(UserInputService.InputEnded, function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
         dragging = false
         dragStart = nil
-        startAbsPos = nil
+        startCenter = nil
     end
 end)
 
