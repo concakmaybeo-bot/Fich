@@ -1,6 +1,6 @@
 --[[
     LARP | FISCH PORT
-    Gộp logic Auto Fish (Axonic Fisch) vào giao diện LARP.
+    Gộp logic Auto Fish (Axonic Fisch) vào giao diện LARP + Teleport + Background + Discord Webhook.
 ]]
 
 if not game:IsLoaded() then
@@ -12,6 +12,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
 
 local VirtualInputManager
 pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
@@ -55,9 +56,20 @@ local Theme = {
 }
 
 local BackgroundConfig = {
-    ImageId = "", -- VD: "rbxassetid://1234567890"
+    ImageId = "", -- VD: "rbxassetid://1234567890" hoặc URL ảnh nếu executor hỗ trợ request/writefile/getcustomasset
     Transparency = 0.65,
     OverlayTransparency = 0.35,
+}
+
+local WebhookConfig = {
+    Url = "", -- Dán Discord Webhook URL vào đây hoặc nhập trong tab Settings
+    Enabled = true,
+    NotifyCatch = true,
+    NotifyLevelUp = true,
+}
+
+local TeleportTargets = {
+    { name = "Preset (Abyssal Zenith)", cframe = CFrame.new(-13776.11, -11047.47, 304.57) },
 }
 
 local ScreenGui = Instance.new("ScreenGui")
@@ -100,10 +112,47 @@ local function Make(className, properties, parent)
     return obj
 end
 
+local function GetHttpRequester()
+    if type(request) == "function" then return request end
+    if type(http_request) == "function" then return http_request end
+    if type(http) == "table" and type(http.request) == "function" then return http.request end
+    if syn and type(syn.request) == "function" then return syn.request end
+    return nil
+end
+
+local function LoadRemoteBackground(url, fileName)
+    local requester = GetHttpRequester()
+    if not requester or type(writefile) ~= "function" or type(getcustomasset) ~= "function" then
+        return nil
+    end
+
+    local ok, res = pcall(function()
+        return requester({ Url = url, Method = "GET" })
+    end)
+    if not ok or not res or res.StatusCode ~= 200 or not res.Body then
+        return nil
+    end
+
+    if not pcall(writefile, fileName, res.Body) then
+        return nil
+    end
+
+    local assetOk, asset = pcall(getcustomasset, fileName)
+    return assetOk and asset or nil
+end
+
 local function NormalizeAssetId(raw)
     if type(raw) ~= "string" then return "" end
     local trimmed = raw:match("^%s*(.-)%s*$") or ""
     if trimmed == "" then return "" end
+    if trimmed:match("^https?://") then
+        local ext = trimmed:match("%.([%a%d]+)[%?#]?.*$")
+        ext = (ext and ext:lower()) or "jpg"
+        if ext ~= "png" and ext ~= "jpg" and ext ~= "jpeg" and ext ~= "webp" then
+            ext = "jpg"
+        end
+        return LoadRemoteBackground(trimmed, "larp_bg." .. ext) or ""
+    end
     if trimmed:match("^rbxassetid://") or trimmed:match("^rbxthumb://") then
         return trimmed
     end
@@ -114,8 +163,76 @@ local function NormalizeAssetId(raw)
     return trimmed
 end
 
+local WebhookQueue = {}
+local WebhookSending = false
+
+local function PostWebhookPayload(url, payload)
+    local cleanUrl = tostring(url or ""):match("^%s*(.-)%s*$")
+    if cleanUrl == "" or not cleanUrl:match("^https://discord%.com/api/webhooks/") and not cleanUrl:match("^https://discordapp%.com/api/webhooks/") then
+        return false, "Invalid webhook URL"
+    end
+
+    local body = HttpService:JSONEncode(payload)
+    local requester = GetHttpRequester()
+    if requester then
+        local ok, res = pcall(function()
+            return requester({
+                Url = cleanUrl,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = body,
+            })
+        end)
+        if ok and res and (res.StatusCode == 200 or res.StatusCode == 204) then
+            return true
+        end
+        return false, tostring(res and res.StatusCode or "request failed")
+    end
+
+    local ok = pcall(function()
+        HttpService:PostAsync(cleanUrl, body, Enum.HttpContentType.ApplicationJson)
+    end)
+    return ok, ok and nil or "HttpService blocked"
+end
+
+local function FlushWebhookQueue()
+    if WebhookSending then return end
+    WebhookSending = true
+    task.spawn(function()
+        while IsCurrentRun() and #WebhookQueue > 0 do
+            local item = table.remove(WebhookQueue, 1)
+            if WebhookConfig.Enabled and WebhookConfig.Url ~= "" then
+                PostWebhookPayload(WebhookConfig.Url, item)
+            end
+            task.wait(1.1)
+        end
+        WebhookSending = false
+    end)
+end
+
+local function QueueWebhookEmbed(title, description, colorHex, fields)
+    if not WebhookConfig.Enabled then return end
+    local cleanUrl = tostring(WebhookConfig.Url or ""):match("^%s*(.-)%s*$")
+    if cleanUrl == "" then return end
+
+    table.insert(WebhookQueue, {
+        username = "LARP • Fisch",
+        embeds = {
+            {
+                title = title,
+                description = description,
+                color = colorHex or 0x694BDC,
+                fields = fields or {},
+                footer = { text = LocalPlayer.Name .. " (" .. tostring(LocalPlayer.UserId) .. ")" },
+                timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+            },
+        },
+    })
+    FlushWebhookQueue()
+end
+
 -- Game modules (bọc pcall để không crash nếu đổi đường dẫn)
-local modulesOk, FishingRodController, ReelController, DataController, RodTargetHandler, Backpack, EquippedRodValue, RodState, RodLibrary = pcall(function()
+local modulesOk, FishingRodController, ReelController, DataController, RodTargetHandler, Backpack, EquippedRodValue, RodState, RodLibrary, LegacyStats = pcall(function()
     local client = ReplicatedStorage:WaitForChild("client", 10)
     local legacyControllers = client:WaitForChild("legacyControllers", 10)
     local shared = ReplicatedStorage:WaitForChild("shared", 10)
@@ -138,7 +255,7 @@ local modulesOk, FishingRodController, ReelController, DataController, RodTarget
     pcall(function() dataCtrl.PlayerDataReplicator:WaitForLoaded() end)
     pcall(function() dataCtrl.InventoryReplicator:WaitForLoaded() end)
 
-    return rodCtrl, reelCtrl, dataCtrl, rodTarget, bp, equippedRod, biteTypes.RodState, rodLib
+    return rodCtrl, reelCtrl, dataCtrl, rodTarget, bp, equippedRod, biteTypes.RodState, rodLib, stats
 end)
 
 local State = {
@@ -171,7 +288,121 @@ local Runtime = {
     AntiStuckRetries = 0,
     CachedShakeVisible = false,
     LastFastFinish = nil,
+    CastAttempt = 0,
+    CastPointOffset = 0,
+    LastLevel = nil,
+    LastCatchSignature = "",
+    LastCatchSentAt = 0,
+    KnownFishNames = {},
 }
+
+local function GetCurrentLevel()
+    local ls = LocalPlayer:FindFirstChild("leaderstats")
+    if ls then
+        for _, name in ipairs({ "Level", "Lv", "Lvl", "Rank" }) do
+            local v = ls:FindFirstChild(name)
+            if v and tonumber(v.Value) then
+                return tonumber(v.Value)
+            end
+        end
+    end
+    if LegacyStats then
+        for _, name in ipairs({ "level", "Level", "lv" }) do
+            local v = LegacyStats:FindFirstChild(name)
+            if v and tonumber(v.Value) then
+                return tonumber(v.Value)
+            end
+        end
+    end
+    if modulesOk and DataController and DataController.PlayerDataReplicator then
+        local ok, lv = pcall(function()
+            local d = DataController.PlayerDataReplicator:Index({ "Stats" }) or DataController.PlayerDataReplicator:Index({})
+            return d and (d.Level or d.level)
+        end)
+        if ok and tonumber(lv) then return tonumber(lv) end
+    end
+    return nil
+end
+
+local function NotifyCatch(fishName, extra)
+    if not WebhookConfig.NotifyCatch then return end
+    local clean = tostring(fishName or ""):match("^%s*(.-)%s*$")
+    if clean == "" then return end
+
+    local now = os.clock()
+    local sig = clean .. "|" .. tostring(extra or "")
+    if sig == Runtime.LastCatchSignature and (now - Runtime.LastCatchSentAt) < 2.5 then
+        return
+    end
+    Runtime.LastCatchSignature = sig
+    Runtime.LastCatchSentAt = now
+
+    local fields = {
+        { name = "Fish", value = clean, inline = true },
+    }
+    if extra and extra ~= "" then
+        table.insert(fields, { name = "Detail", value = tostring(extra), inline = true })
+    end
+    local lv = GetCurrentLevel()
+    if lv then
+        table.insert(fields, { name = "Level", value = tostring(lv), inline = true })
+    end
+
+    QueueWebhookEmbed("🎣 Fish Caught", "Caught **" .. clean .. "**", 0x4BBE7D, fields)
+end
+
+local function ExtractFishFromText(text)
+    if type(text) ~= "string" then return nil end
+    local t = text:gsub("<[^>]+>", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+    if t == "" then return nil end
+
+    local caught = t:match("[Cc]aught%s+(.+)$") or t:match("[Cc]âu%s+[đd][ưươ]ợc%s+(.+)$")
+    if caught then
+        caught = caught:gsub("[!%.]+$", "")
+        return caught
+    end
+    return nil
+end
+
+local function HookCatchNotifications()
+    local function watchGui(obj)
+        if obj:IsA("TextLabel") or obj:IsA("TextButton") then
+            connect(obj:GetPropertyChangedSignal("Text"), function()
+                local fish = ExtractFishFromText(obj.Text)
+                if fish then
+                    NotifyCatch(fish, obj.Text)
+                end
+            end)
+        end
+    end
+
+    for _, d in ipairs(PlayerGui:GetDescendants()) do
+        watchGui(d)
+    end
+    connect(PlayerGui.DescendantAdded, watchGui)
+
+    if modulesOk and DataController and DataController.InventoryReplicator then
+        pcall(function()
+            local inv = DataController.PlayerDataReplicator:Index({ "Inventory" }) or DataController.PlayerDataReplicator:Index({ "Fish" })
+            if type(inv) == "table" then
+                for k in pairs(inv) do
+                    Runtime.KnownFishNames[tostring(k)] = true
+                end
+            end
+        end)
+    end
+
+    local textChat = game:GetService("TextChatService")
+    connect(textChat.MessageReceived, function(msg)
+        if not msg or not msg.Text then return end
+        local fish = ExtractFishFromText(msg.Text)
+        if fish then
+            NotifyCatch(fish, msg.Text)
+        end
+    end)
+end
+
+pcall(HookCatchNotifications)
 
 local function RestoreMinigameSpeed()
     pcall(function()
@@ -877,6 +1108,37 @@ local function setAutoEquip(value)
     end)
 end
 
+local function TeleportToCFrame(cf)
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root or typeof(cf) ~= "CFrame" then return false end
+
+    local wasAutoFish = State.AutoFish
+    if wasAutoFish then
+        setAutoFish(false)
+        task.wait(0.05)
+    end
+
+    local ok = pcall(function()
+        if char.PrimaryPart then
+            char:PivotTo(cf)
+        else
+            root.CFrame = cf
+        end
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end)
+
+    if wasAutoFish then
+        task.delay(0.35, function()
+            if IsCurrentRun() and not State.AutoFish then
+                setAutoFish(true)
+            end
+        end)
+    end
+    return ok
+end
+
 -- ================= LARP UI =================
 local Main = Make("Frame", {
     Name = "Main",
@@ -1127,6 +1389,23 @@ local function InfoCard(title, description)
     return card, desc
 end
 
+local function MakeButton(title, onClick)
+    local row = Make("TextButton", {
+        Size = UDim2.new(1, -4, 0, 42),
+        BackgroundColor3 = Theme.Panel2,
+        BorderSizePixel = 0,
+        Font = Enum.Font.GothamBold,
+        Text = title,
+        TextColor3 = Theme.Text,
+        TextSize = 11,
+    }, PageHolder)
+    Corner(row, 9)
+    Stroke(row, Theme.Stroke, 1)
+    row.Activated:Connect(function()
+        if onClick then onClick() end
+    end)
+end
+
 local function MakeToggle(title, initial, onChanged)
     local row = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 48),
@@ -1291,7 +1570,7 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
         end
     end)
     connect(UserInputService.InputChanged, function(input)
-        if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
             setFromX(input.Position.X)
         end
     end)
@@ -1362,6 +1641,7 @@ end
 
 local pages = {
     { name = "🎣  Fishing", title = "FISHING" },
+    { name = "🧭  Teleport", title = "TELEPORT" },
     { name = "⚙  Settings", title = "SETTINGS" },
 }
 
@@ -1383,11 +1663,55 @@ local function BuildPage(index)
             State.CastPower = val
         end)
         MakeToggle("Auto Equip Rod", State.AutoEquipRod, setAutoEquip)
+    elseif index == 2 then
+        Section("TELEPORT")
+        MakeButton("Teleport to -13776.11, -11047.47, 304.57", function()
+            local ok = TeleportToCFrame(TeleportTargets[1].cframe)
+            PageHint.Text = ok and "Teleported" or "Teleport failed"
+        end)
+        MakeInputRow(
+            "Custom CFrame (X, Y, Z)",
+            "-13776.11, -11047.47, 304.57",
+            "-13776.11, -11047.47, 304.57",
+            function(text)
+                local x, y, z = text:match("([%-?%d%.]+)%s*,%s*([%-?%d%.]+)%s*,%s*([%-?%d%.]+)")
+                if x and y and z then
+                    local ok = TeleportToCFrame(CFrame.new(tonumber(x), tonumber(y), tonumber(z)))
+                    PageHint.Text = ok and "Teleported" or "Teleport failed"
+                else
+                    PageHint.Text = "Invalid XYZ"
+                end
+            end
+        )
     else
+        Section("DISCORD WEBHOOK")
+        MakeInputRow(
+            "Webhook URL",
+            "https://discord.com/api/webhooks/...",
+            WebhookConfig.Url,
+            function(text)
+                WebhookConfig.Url = tostring(text or ""):match("^%s*(.-)%s*$") or ""
+                PageHint.Text = WebhookConfig.Url ~= "" and "Webhook saved" or "Webhook cleared"
+            end
+        )
+        MakeToggle("Webhook Enabled", WebhookConfig.Enabled, function(v) WebhookConfig.Enabled = v end)
+        MakeToggle("Notify Fish Caught", WebhookConfig.NotifyCatch, function(v) WebhookConfig.NotifyCatch = v end)
+        MakeToggle("Notify Level Up", WebhookConfig.NotifyLevelUp, function(v) WebhookConfig.NotifyLevelUp = v end)
+        MakeButton("Test Webhook", function()
+            local lv = GetCurrentLevel()
+            QueueWebhookEmbed(
+                "LARP Webhook Test",
+                "Webhook connected.",
+                0x694BDC,
+                lv and { { name = "Level", value = tostring(lv), inline = true } } or {}
+            )
+            PageHint.Text = "Webhook queued"
+        end)
+
         Section("BACKGROUND IMAGE")
         MakeInputRow(
-            "Asset ID / rbxassetid",
-            "VD: 1234567890 hoặc rbxassetid://...",
+            "Asset ID / URL",
+            "rbxassetid://... hoặc URL (nếu executor hỗ trợ)",
             BackgroundConfig.ImageId,
             function(text)
                 ApplyBackground(text, nil, nil)
@@ -1451,7 +1775,7 @@ Header.InputBegan:Connect(function(input)
     end
 end)
 connect(UserInputService.InputChanged, function(input)
-    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
         local delta = input.Position - dragStart
         Main.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X, startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
     end
@@ -1462,12 +1786,30 @@ connect(UserInputService.InputEnded, function(input)
     end
 end)
 
--- Status loop
+-- Status & Level-Up loop
 local statusElapsed = 0
+Runtime.LastLevel = GetCurrentLevel()
 connect(RunService.Heartbeat, function(dt)
     statusElapsed += dt
     if statusElapsed < 0.125 then return end
     statusElapsed = 0
+
+    local currentLevel = GetCurrentLevel()
+    if currentLevel then
+        if Runtime.LastLevel and currentLevel > Runtime.LastLevel and WebhookConfig.NotifyLevelUp then
+            QueueWebhookEmbed(
+                "⬆️ Level Up",
+                "Level increased from **" .. tostring(Runtime.LastLevel) .. "** to **" .. tostring(currentLevel) .. "**",
+                0x694BDC,
+                {
+                    { name = "Previous", value = tostring(Runtime.LastLevel), inline = true },
+                    { name = "Current", value = tostring(currentLevel), inline = true },
+                }
+            )
+        end
+        Runtime.LastLevel = currentLevel
+    end
+
     local text = State.AutoFish and (Runtime.AutoFishPhase .. " | " .. Runtime.LastCastMethod) or "Ready"
     PageHint.Text = text
     if statusDescLabel and statusDescLabel.Parent then
