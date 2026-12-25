@@ -1,22 +1,46 @@
 --[[
-    CAFE HUB | REDZ-INSPIRED UI + AXONIC FISH WIRING
-    Farm và Settings điều khiển State của script Axonic Fisch.
-    Cần thêm vào script gốc:
-        env.AxonicFischState = State
-        env.AxonicFischRuntime = Runtime
+    CAFE HUB | FISCH PORT
+    Gộp logic Auto Fish (Axonic Fisch) vào giao diện Cafe Hub.
 ]]
 
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
-local RunService = game:GetService("RunService")
+
+local VirtualInputManager
+pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
+
+local VirtualUser
+pcall(function() VirtualUser = game:GetService("VirtualUser") end)
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
-local Env = (type(getgenv) == "function" and getgenv()) or _G
 
+local Environment = (type(getgenv) == "function" and getgenv()) or _G
+if type(Environment.AxonicFischCleanup) == "function" then
+    pcall(Environment.AxonicFischCleanup)
+end
+if type(Environment.CafeHubFischCleanup) == "function" then
+    pcall(Environment.CafeHubFischCleanup)
+end
+
+local ThisRun = {}
+Environment.CafeHubFischRun = ThisRun
+local function IsCurrentRun()
+    return Environment.CafeHubFischRun == ThisRun
+end
+
+-- Xóa bản UI cũ
 local old = PlayerGui:FindFirstChild("CafeHub_UI")
-if old then old:Destroy() end
+if old then
+    old:Destroy()
+end
 
 local Theme = {
     Background = Color3.fromRGB(17, 19, 24),
@@ -31,11 +55,19 @@ local Theme = {
 }
 
 local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "địt tao đi"
+ScreenGui.Name = "CafeHub_UI"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.IgnoreGuiInset = true
+ScreenGui.DisplayOrder = 102
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.Parent = PlayerGui
+
+local Connections = {}
+local function connect(signal, callback)
+    local c = signal:Connect(callback)
+    table.insert(Connections, c)
+    return c
+end
 
 local function Corner(parent, radius)
     local c = Instance.new("UICorner")
@@ -55,11 +87,777 @@ end
 
 local function Make(className, properties, parent)
     local obj = Instance.new(className)
-    for k, v in pairs(properties or {}) do obj[k] = v end
+    for k, v in pairs(properties or {}) do
+        obj[k] = v
+    end
     obj.Parent = parent
     return obj
 end
 
+-- Game modules (bọc pcall để không crash nếu đổi đường dẫn)
+local modulesOk, FishingRodController, ReelController, DataController, RodTargetHandler, Backpack, EquippedRodValue, RodState, RodLibrary = pcall(function()
+    local client = ReplicatedStorage:WaitForChild("client", 10)
+    local legacyControllers = client:WaitForChild("legacyControllers", 10)
+    local shared = ReplicatedStorage:WaitForChild("shared", 10)
+    local modules = shared:WaitForChild("modules", 10)
+    local libraryFolder = modules:WaitForChild("library", 10)
+    local fishingFolder = modules:WaitForChild("fishing", 10)
+
+    local rodCtrl = require(legacyControllers:WaitForChild("FishingRodController"))
+    local reelCtrl = require(legacyControllers:WaitForChild("ReelController"))
+    local dataCtrl = require(legacyControllers:WaitForChild("DataController"))
+    local quickHandlers = legacyControllers:WaitForChild("QuickAccessController"):WaitForChild("TargetHandlers")
+    local rodTarget = require(quickHandlers:WaitForChild("rod"))
+    local bp = require(client:WaitForChild("modules"):WaitForChild("ui"):WaitForChild("Backpack"))
+    local legacyData = require(client:WaitForChild("modules"):WaitForChild("legacyLocalPlayerData"))
+    local biteTypes = require(fishingFolder:WaitForChild("BiteTypes"))
+    local rodLib = require(libraryFolder:WaitForChild("rods"))
+    local stats = legacyData.fetch():WaitForChild("Stats")
+    local equippedRod = stats:WaitForChild("rod")
+
+    pcall(function() dataCtrl.PlayerDataReplicator:WaitForLoaded() end)
+    pcall(function() dataCtrl.InventoryReplicator:WaitForLoaded() end)
+
+    return rodCtrl, reelCtrl, dataCtrl, rodTarget, bp, equippedRod, biteTypes.RodState, rodLib
+end)
+
+local State = {
+    AutoFish = false,
+    AutoFishThread = 0,
+    CatchSpeed = "Adaptive", -- "Adaptive" | "Fast"
+    CastPower = 85,
+    AutoEquipRod = false,
+    AutoEquipRodThread = 0,
+    AntiStuck = true,
+    AntiStuckSeconds = 18,
+}
+
+local Runtime = {
+    LastRodState = nil,
+    RodStateSince = os.clock(),
+    LastCast = 0,
+    LastCastMethod = "Idle",
+    AutoFishPhase = "Idle",
+    CastStartedAt = 0,
+    CooldownUntil = 0,
+    SawShake = false,
+    SawReel = false,
+    LastShakeVisibleAt = 0,
+    LastShakeClickAt = 0,
+    ShakeClicks = 0,
+    CastInputHeld = false,
+    OriginalMinigameSpeedMulti = LocalPlayer:GetAttribute("MinigameSpeedMulti"),
+    LastCatchAt = os.clock(),
+    AntiStuckRetries = 0,
+    CachedShakeVisible = false,
+    LastFastFinish = nil,
+}
+
+local function RestoreMinigameSpeed()
+    pcall(function()
+        LocalPlayer:SetAttribute("MinigameSpeedMulti", Runtime.OriginalMinigameSpeedMulti)
+    end)
+end
+
+local ReelBindName = "CafeHubFischReel_" .. tostring(math.random(100000, 999999))
+
+local function GetOwnedRods()
+    local Options = {}
+    if not modulesOk or not DataController or not RodLibrary then
+        return { "No Rods" }
+    end
+    local ok = pcall(function()
+        DataController.PlayerDataReplicator:WaitForLoaded()
+        local Rods = DataController.PlayerDataReplicator:Index({ "Rods" }) or {}
+        for Name in pairs(Rods) do
+            if type(Name) == "string" and type(RodLibrary[Name]) == "table" then
+                table.insert(Options, Name)
+            end
+        end
+    end)
+    if not ok or #Options == 0 then
+        return { "No Rods" }
+    end
+    table.sort(Options)
+    return Options
+end
+
+local function RodScore(Name)
+    local Data = RodLibrary and RodLibrary[Name]
+    if type(Data) ~= "table" then return -math.huge end
+    return (tonumber(Data.Luck) or 0) * 1000
+        + (tonumber(Data.LureSpeed) or 0) * 10
+        + (tonumber(Data.Resilience) or 0)
+        + (tonumber(Data.Control) or 0) * 100
+end
+
+local function FindBestOwnedRod()
+    local BestName, BestScore = nil, -math.huge
+    for _, Name in ipairs(GetOwnedRods()) do
+        if Name ~= "No Rods" then
+            local Score = RodScore(Name)
+            if Score > BestScore then
+                BestScore = Score
+                BestName = Name
+            end
+        end
+    end
+    return BestName
+end
+
+local function GetEquippedTool()
+    local Character = LocalPlayer.Character
+    if not Character then return nil end
+    return Character:FindFirstChildOfClass("Tool")
+end
+
+local function IsRodEquipped(Name)
+    local Tool = GetEquippedTool()
+    return Tool ~= nil and Tool.Name == Name
+end
+
+local function FindRodTool(Name)
+    local Character = LocalPlayer.Character
+    if Character then
+        local Tool = Character:FindFirstChild(Name)
+        if Tool and Tool:IsA("Tool") then return Tool end
+    end
+    local PlayerBackpack = LocalPlayer:FindFirstChild("Backpack")
+    if PlayerBackpack then
+        local Tool = PlayerBackpack:FindFirstChild(Name)
+        if Tool and Tool:IsA("Tool") then return Tool end
+    end
+    return nil
+end
+
+local Equipping = false
+local function EquipRod(Name)
+    if not modulesOk or not Name or Name == "No Rods" or type(RodLibrary[Name]) ~= "table" then
+        return false
+    end
+    if IsRodEquipped(Name) then return true end
+    if Equipping then return false end
+    Equipping = true
+
+    local ok = false
+    if EquippedRodValue and EquippedRodValue.Value == Name then
+        ok = pcall(function() Backpack.equipRod() end)
+    else
+        ok = pcall(function() RodTargetHandler.Select(Name) end)
+    end
+    if not ok then
+        Equipping = false
+        return false
+    end
+
+    local Deadline = os.clock() + 3
+    while IsCurrentRun() and os.clock() < Deadline do
+        if IsRodEquipped(Name) then
+            Equipping = false
+            return true
+        end
+        task.wait(0.05)
+    end
+    Equipping = false
+    return IsRodEquipped(Name)
+end
+
+local function GetTargetRod()
+    local tool = GetEquippedTool()
+    if tool and RodLibrary and type(RodLibrary[tool.Name]) == "table" then
+        return tool.Name
+    end
+    local target = EquippedRodValue and EquippedRodValue.Value
+    if target and target ~= "" and target ~= "None" and RodLibrary and type(RodLibrary[target]) == "table" then
+        return target
+    end
+    return FindBestOwnedRod()
+end
+
+local function EnsureRod()
+    local target = GetTargetRod()
+    return target ~= nil and EquipRod(target)
+end
+
+local function HandleReelAssist()
+    if not IsCurrentRun() or not State.AutoFish or not modulesOk or not ReelController then return end
+    local Reel = ReelController.ActiveReel
+    if not Reel or Reel.active == false then return end
+
+    if type(Reel.fishPosition) == "number" then
+        Reel.barPosition = math.clamp(Reel.fishPosition, 0, 1)
+    end
+    if Reel.core and Reel.core.rod then
+        Reel.core.rod.CurrentVelocity = 0
+        Reel.core.rod.CurrentAcceleration = 0
+    end
+    Reel.perfect = true
+
+    if State.CatchSpeed == "Fast" and Reel.ready then
+        local Marker = tostring(Reel.base_seed or Reel.start or Reel)
+        if Runtime.LastFastFinish ~= Marker then
+            Runtime.LastFastFinish = Marker
+            local thread = State.AutoFishThread
+            task.delay(0.30, function()
+                if IsCurrentRun()
+                    and State.AutoFish
+                    and State.AutoFishThread == thread
+                    and State.CatchSpeed == "Fast"
+                    and ReelController.ActiveReel == Reel
+                    and Reel.active
+                then
+                    pcall(Reel.EndMinigame, Reel, true)
+                end
+            end)
+        end
+    end
+end
+
+pcall(function()
+    RunService:BindToRenderStep(ReelBindName, Enum.RenderPriority.Last.Value, HandleReelAssist)
+end)
+
+local function GetCastPower()
+    return math.clamp(tonumber(State.CastPower) or 85, 10, 100)
+end
+
+local function IsGuiVisible(Object)
+    if not Object or not Object:IsA("GuiObject") then return false end
+    if Object.AbsoluteSize.X <= 1 or Object.AbsoluteSize.Y <= 1 then return false end
+    local Current = Object
+    while Current and Current ~= PlayerGui do
+        if Current:IsA("GuiObject") and Current.Visible == false then return false end
+        if Current:IsA("LayerCollector") and Current.Enabled == false then return false end
+        Current = Current.Parent
+    end
+    return true
+end
+
+local function GetShakeGui()
+    local Gui = PlayerGui:FindFirstChild("shakeui")
+    if not Gui then
+        Runtime.CachedShakeVisible = false
+        return nil
+    end
+    if Gui:IsA("LayerCollector") and Gui.Enabled == false then
+        Runtime.CachedShakeVisible = false
+        return nil
+    end
+    Runtime.CachedShakeVisible = true
+    Runtime.LastShakeVisibleAt = os.clock()
+    return Gui
+end
+
+local function FindShakeButton()
+    local Gui = GetShakeGui()
+    if not Gui then return nil end
+    local Safezone = Gui:FindFirstChild("safezone")
+    if not Safezone then return nil end
+    for _, Object in ipairs(Safezone:GetChildren()) do
+        if Object:IsA("GuiButton") and IsGuiVisible(Object) then
+            return Object
+        end
+    end
+    return nil
+end
+
+local function IsOwnGui(object)
+    return object and ScreenGui and object:IsDescendantOf(ScreenGui)
+end
+
+local function GetSafeWorldClickPosition()
+    local Camera = workspace.CurrentCamera
+    if not Camera then return 800, 600 end
+    local Size = Camera.ViewportSize
+    local points = { { .82, .78 }, { .82, .60 }, { .70, .72 }, { .48, .78 }, { .85, .36 }, { .68, .28 }, { .92, .48 } }
+    local offset = Runtime.CastPointOffset or 0
+    local fallbackX, fallbackY
+
+    for i = 1, #points do
+        local point = points[(i + offset - 1) % #points + 1]
+        local X, Y = math.floor(Size.X * point[1]), math.floor(Size.Y * point[2])
+        local blocked = false
+
+        if ScreenGui.Enabled then
+            for _, frame in ipairs(ScreenGui:GetChildren()) do
+                if frame:IsA("Frame") and frame.Visible then
+                    local p, z = frame.AbsolutePosition, frame.AbsoluteSize
+                    if X >= p.X - 8 and X <= p.X + z.X + 8 and Y >= p.Y - 40 and Y <= p.Y + z.Y + 40 then
+                        blocked = true
+                    end
+                end
+            end
+        end
+
+        if not blocked and not fallbackX then
+            fallbackX, fallbackY = X, Y
+        end
+
+        if not blocked then
+            local ok, objects = pcall(PlayerGui.GetGuiObjectsAtPosition, PlayerGui, X, Y)
+            if ok then
+                for _, object in ipairs(objects) do
+                    if IsGuiVisible(object) and (object:IsA("GuiButton") or object:IsA("TextBox") or object.Active) then
+                        blocked = true
+                        break
+                    end
+                end
+            end
+        end
+
+        if not blocked then
+            return X, Y
+        end
+    end
+    return fallbackX, fallbackY
+end
+
+local function SendLocalMouse(X, Y, IsDown)
+    X = math.floor(tonumber(X) or 0)
+    Y = math.floor(tonumber(Y) or 0)
+    if VirtualInputManager then
+        local ok = pcall(function()
+            VirtualInputManager:SendMouseMoveEvent(X, Y, game)
+            VirtualInputManager:SendMouseButtonEvent(X, Y, 0, IsDown == true, game, 0)
+        end)
+        if ok then return true end
+    end
+    if VirtualUser then
+        local Camera = workspace.CurrentCamera
+        local cf = Camera and Camera.CFrame or CFrame.new()
+        local ok = pcall(function()
+            VirtualUser:CaptureController()
+            if IsDown then
+                VirtualUser:Button1Down(Vector2.new(X, Y), cf)
+            else
+                VirtualUser:Button1Up(Vector2.new(X, Y), cf)
+            end
+        end)
+        if ok then return true end
+    end
+    return false
+end
+
+local function ReleaseCastInput()
+    if not Runtime.CastInputHeld then return true end
+    local method, tool = Runtime.CastInputMethod, Runtime.CastTool
+    local x, y = Runtime.CastX, Runtime.CastY
+    Runtime.CastInputHeld = false
+    Runtime.CastInputMethod, Runtime.CastTool = nil, nil
+
+    local ok = false
+    if method == "Tool" and tool then
+        ok = pcall(tool.Deactivate, tool)
+    elseif method == "VirtualInputManager" and VirtualInputManager then
+        ok = pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0) end)
+    elseif method == "VirtualUser" and VirtualUser then
+        ok = pcall(function()
+            local cam = workspace.CurrentCamera
+            VirtualUser:Button1Up(Vector2.new(x, y), cam and cam.CFrame or CFrame.new())
+        end)
+    end
+    if not ok and method ~= "Tool" and x and y then
+        ok = SendLocalMouse(x, y, false)
+    end
+    return ok
+end
+
+local function BeginCastInput(method, tool, x, y, thread)
+    if method ~= "Tool" and not x then return false end
+    if method == "VirtualInputManager" then
+        if not VirtualInputManager then return false end
+        pcall(function() VirtualInputManager:SendMouseMoveEvent(x, y, game) end)
+        RunService.Heartbeat:Wait()
+    end
+    if not IsCurrentRun() or not State.AutoFish or State.AutoFishThread ~= thread then return false end
+
+    local ok = false
+    if method == "VirtualInputManager" then
+        ok = pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0) end)
+    elseif method == "VirtualUser" and VirtualUser then
+        ok = pcall(function()
+            local cam = workspace.CurrentCamera
+            VirtualUser:CaptureController()
+            VirtualUser:Button1Down(Vector2.new(x, y), cam and cam.CFrame or CFrame.new())
+        end)
+    elseif method == "Tool" and tool and tool.Parent == LocalPlayer.Character then
+        ok = pcall(tool.Activate, tool)
+    end
+
+    if ok then
+        Runtime.CastInputHeld = true
+        Runtime.CastInputMethod = method
+        Runtime.CastTool = tool
+        Runtime.CastX, Runtime.CastY = x, y
+    end
+    return ok
+end
+
+local function ClickShakeButton()
+    if not GetShakeGui() then return false end
+    local Now = os.clock()
+    if Now - Runtime.LastShakeClickAt < 0.28 then return true end
+
+    local ok = false
+    if VirtualInputManager then
+        ok = pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+            task.wait(0.015)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+        end)
+    end
+    if not ok then
+        local Button = FindShakeButton()
+        if Button then
+            local pos, size = Button.AbsolutePosition, Button.AbsoluteSize
+            local X, Y = pos.X + size.X * 0.5, pos.Y + size.Y * 0.5
+            ok = SendLocalMouse(X, Y, true)
+            task.wait(0.02)
+            ok = SendLocalMouse(X, Y, false) and ok
+        end
+    end
+    if ok then
+        Runtime.LastShakeClickAt = os.clock()
+        Runtime.ShakeClicks = Runtime.ShakeClicks + 1
+        Runtime.LastShakeVisibleAt = Runtime.LastShakeClickAt
+        Runtime.AutoFishPhase = "Shaking (" .. tostring(Runtime.ShakeClicks) .. ")"
+        Runtime.LastCastMethod = "SHAKE input"
+    end
+    return ok
+end
+
+local function CaptureTallGuiObjects()
+    local Result = {}
+    for _, Object in ipairs(PlayerGui:GetDescendants()) do
+        if Object:IsA("GuiObject") then
+            local Size = Object.AbsoluteSize
+            if Size.Y >= 70 and Size.Y <= 420 and Size.X >= 3 and Size.X <= 70
+                and Size.Y >= Size.X * 3.0 and not IsOwnGui(Object) and IsGuiVisible(Object) then
+                Result[Object] = true
+            end
+        end
+    end
+    return Result
+end
+
+local function ScoreCastMeter(Object, Baseline)
+    if not Object or not Object.Parent then return -1 end
+    local Size = Object.AbsoluteSize
+    if Size.Y < 70 or Size.Y > 420 or Size.X < 3 or Size.X > 70 or Size.Y < Size.X * 3.0 then return -1 end
+    if IsOwnGui(Object) or not IsGuiVisible(Object) then return -1 end
+    local Score = Baseline and Baseline[Object] and 0 or 12
+    local Name = tostring(Object.Name):lower()
+    for _, Key in ipairs({ "cast", "power", "charge", "meter", "bar" }) do
+        if Name:find(Key, 1, true) then Score = Score + 7 end
+    end
+    if Object:FindFirstChildWhichIsA("GuiObject", true) then Score = Score + 2 end
+    return Score
+end
+
+local function FindCastMeter(Baseline, Timeout, Running)
+    local Deadline = os.clock() + (Timeout or 0.55)
+    repeat
+        if not Running() then return nil end
+        local Best, BestScore = nil, -1
+        for _, Object in ipairs(PlayerGui:GetDescendants()) do
+            if Object:IsA("GuiObject") then
+                local Score = ScoreCastMeter(Object, Baseline)
+                if Score > BestScore then
+                    Best, BestScore = Object, Score
+                end
+            end
+        end
+        if Best and BestScore >= 10 then return Best end
+        task.wait(0.075)
+    until os.clock() >= Deadline
+    return nil
+end
+
+local function GetCastMeterRatio(Meter, Previous)
+    if not Meter or not Meter.Parent or not IsGuiVisible(Meter) then return nil end
+    local H = math.max(1, Meter.AbsoluteSize.Y)
+    local BestRatio, FullRatio = nil, false
+    for _, Object in ipairs(Meter:GetDescendants()) do
+        if Object:IsA("GuiObject") and IsGuiVisible(Object) then
+            local Size = Object.AbsoluteSize
+            if Size.Y >= 2 and Size.Y <= H * 1.05 and Size.X >= math.max(2, Meter.AbsoluteSize.X * 0.22) then
+                local Ratio = math.clamp(Size.Y / H, 0, 1)
+                if Previous and Previous[Object] and Previous[Object] < 0.995 and Previous[Object] >= 0.70 and Ratio >= 0.995 then
+                    FullRatio = true
+                end
+                if Previous then Previous[Object] = Ratio end
+                if Ratio < 0.995 and (not BestRatio or Ratio > BestRatio) then
+                    BestRatio = Ratio
+                end
+            end
+        end
+    end
+    if FullRatio then return 1 end
+    return BestRatio
+end
+
+local function HoldUntilCastPower(TargetPower, Baseline, Thread)
+    local function Running()
+        return IsCurrentRun() and State.AutoFish and State.AutoFishThread == Thread and Runtime.CastInputHeld
+    end
+    local Target = math.clamp((tonumber(TargetPower) or 85) / 100, 0.10, 1.00)
+    local Meter = FindCastMeter(Baseline, 0.50, Running)
+    if Meter then
+        local Deadline = os.clock() + 1.65
+        local Previous = {}
+        while os.clock() < Deadline and Running() do
+            local Ratio = GetCastMeterRatio(Meter, Previous)
+            if Ratio and Ratio >= Target - 0.012 then
+                Runtime.LastCastMethod = string.format("meter %.0f%%", Ratio * 100)
+                return true
+            end
+            task.wait(0.012)
+        end
+    end
+    local FallbackDeadline = os.clock() + 0.10 + 0.78 * Target
+    while Running() and os.clock() < FallbackDeadline do
+        task.wait(0.025)
+    end
+    Runtime.LastCastMethod = "timed fallback"
+    return Running()
+end
+
+local function GetLiveRodState()
+    local Tool = GetEquippedTool()
+    local Values = Tool and Tool:FindFirstChild("values")
+    local StateValue = Values and Values:FindFirstChild("state")
+    if StateValue and tonumber(StateValue.Value) then
+        return tonumber(StateValue.Value)
+    end
+    local Rod = modulesOk and FishingRodController and FishingRodController:GetRod()
+    return Rod and tonumber(Rod.State) or nil
+end
+
+local function PerformLocalInputCast()
+    local Target = GetTargetRod()
+    if not Target or Target == "" or Target == "None" or Target == "No Rods" then
+        Runtime.AutoFishPhase = "Waiting for rod"
+        return false
+    end
+    if not IsRodEquipped(Target) then
+        Runtime.AutoFishPhase = "Equipping rod"
+        if not EnsureRod() then return false end
+    end
+    local Tool = FindRodTool(Target)
+    if not Tool or Tool.Parent ~= LocalPlayer.Character then
+        Runtime.AutoFishPhase = "Waiting for tool"
+        return false
+    end
+    if UserInputService:GetFocusedTextBox() then
+        Runtime.AutoFishPhase = "Typing..."
+        return false
+    end
+
+    local Power = GetCastPower()
+    local Thread = State.AutoFishThread
+    local function running()
+        return IsCurrentRun() and State.AutoFish and State.AutoFishThread == Thread
+    end
+
+    local initialState = GetLiveRodState()
+    if initialState and RodState and (initialState == RodState.Searching or initialState == RodState.Luring) then
+        Runtime.CastStartedAt = os.clock()
+        Runtime.AutoFishPhase = "Waiting for SHAKE"
+        return true
+    end
+
+    local methods = {}
+    if VirtualInputManager then table.insert(methods, "VirtualInputManager") end
+    table.insert(methods, "Tool")
+    if VirtualUser then table.insert(methods, "VirtualUser") end
+
+    local index = (Runtime.CastAttempt or 0) % #methods + 1
+    local method = methods[index]
+    local X, Y = GetSafeWorldClickPosition()
+    if method ~= "Tool" and not X then method = "Tool" end
+
+    local MeterBaseline = CaptureTallGuiObjects()
+    Runtime.AutoFishPhase = "Charging " .. tostring(Power) .. "%"
+    Runtime.ShakeClicks = 0
+    Runtime.LastShakeClickAt = 0
+    Runtime.SawShake = false
+    Runtime.SawReel = false
+
+    if not BeginCastInput(method, Tool, X, Y, Thread) then
+        Runtime.CastAttempt = index
+        Runtime.CooldownUntil = os.clock() + 0.25
+        return false
+    end
+
+    HoldUntilCastPower(Power, MeterBaseline, Thread)
+    if not running() then return false end
+    local released = ReleaseCastInput()
+    Runtime.AutoFishPhase = "Checking throw"
+
+    local deadline = os.clock() + 1.25
+    repeat
+        if not running() then return false end
+        local live = GetLiveRodState()
+        local reel = modulesOk and ReelController and ReelController.ActiveReel
+        if GetShakeGui() or (reel and reel.active ~= false)
+            or (live and RodState and live ~= RodState.Equipped and live ~= RodState.Casting) then
+            Runtime.LastCast = os.clock()
+            Runtime.CastStartedAt = Runtime.LastCast
+            Runtime.AutoFishPhase = "Waiting for SHAKE"
+            return true
+        end
+        task.wait(0.05)
+    until os.clock() >= deadline
+
+    if released then
+        Runtime.CastStartedAt = os.clock()
+        Runtime.AutoFishPhase = "Waiting for SHAKE"
+        return true
+    end
+    Runtime.CastAttempt = index
+    Runtime.CooldownUntil = os.clock() + 0.35
+    return false
+end
+
+local function ResetStuckCast(Reason)
+    ReleaseCastInput()
+    local LiveState = GetLiveRodState()
+    if LiveState and RodState and LiveState ~= RodState.Equipped then
+        local X, Y = GetSafeWorldClickPosition()
+        if X then
+            SendLocalMouse(X, Y, true)
+            task.wait(0.035)
+            SendLocalMouse(X, Y, false)
+        end
+    end
+    Runtime.CastStartedAt = 0
+    Runtime.SawShake = false
+    Runtime.SawReel = false
+    Runtime.CooldownUntil = os.clock() + 0.55
+    Runtime.AntiStuckRetries = Runtime.AntiStuckRetries + 1
+    Runtime.AutoFishPhase = "Anti-stuck reset"
+    Runtime.LastCastMethod = tostring(Reason or "Stuck")
+end
+
+local function AutoFishStep()
+    local Now = os.clock()
+    local Target = GetTargetRod()
+    if not Target or Target == "" or Target == "None" or Target == "No Rods" then
+        Runtime.AutoFishPhase = "No rod"
+        return
+    end
+    if not IsRodEquipped(Target) then
+        ReleaseCastInput()
+        Runtime.AutoFishPhase = "Equipping rod"
+        EnsureRod()
+        return
+    end
+
+    local Reel = modulesOk and ReelController and ReelController.ActiveReel
+    if Reel and Reel.active ~= false then
+        ReleaseCastInput()
+        Runtime.SawReel = true
+        Runtime.AutoFishPhase = "Reeling"
+        HandleReelAssist()
+        return
+    end
+
+    if Runtime.SawReel then
+        Runtime.SawReel = false
+        Runtime.SawShake = false
+        Runtime.CastStartedAt = 0
+        Runtime.LastCatchAt = Now
+        Runtime.CooldownUntil = Now + 0.85
+        Runtime.AutoFishPhase = "Catch finished"
+        return
+    end
+
+    if GetShakeGui() then
+        ReleaseCastInput()
+        Runtime.SawShake = true
+        Runtime.AutoFishPhase = "Shaking"
+        ClickShakeButton()
+        return
+    end
+
+    if Runtime.SawShake and (Now - Runtime.LastShakeVisibleAt < 3.5) then
+        Runtime.AutoFishPhase = "Waiting for reel"
+        return
+    end
+
+    if Now < Runtime.CooldownUntil then
+        Runtime.AutoFishPhase = "Cooldown"
+        return
+    end
+
+    if Runtime.CastStartedAt > 0 then
+        local Elapsed = Now - Runtime.CastStartedAt
+        local LiveState = GetLiveRodState()
+        if State.AntiStuck then
+            if Elapsed >= 3.0 and LiveState and RodState and (LiveState == RodState.Equipped or LiveState == RodState.Casting) then
+                ResetStuckCast("Throw failed")
+                return
+            end
+            if Elapsed >= math.max(8, tonumber(State.AntiStuckSeconds) or 18) then
+                ResetStuckCast("No progress")
+                return
+            end
+        elseif Elapsed >= 35 then
+            Runtime.CastStartedAt = 0
+            Runtime.SawShake = false
+        end
+        Runtime.AutoFishPhase = Runtime.SawShake and "Waiting for reel" or "Waiting for SHAKE"
+        return
+    end
+
+    PerformLocalInputCast()
+end
+
+local function setAutoFish(value)
+    State.AutoFish = value
+    State.AutoFishThread = State.AutoFishThread + 1
+    local thread = State.AutoFishThread
+    ReleaseCastInput()
+    Runtime.LastFastFinish = nil
+    Runtime.CastStartedAt = 0
+    Runtime.CooldownUntil = 0
+    Runtime.SawShake = false
+    Runtime.SawReel = false
+    Runtime.AutoFishPhase = value and "Starting" or "Idle"
+    if not value then
+        RestoreMinigameSpeed()
+        return
+    end
+    task.spawn(function()
+        EnsureRod()
+        while IsCurrentRun() and State.AutoFish and State.AutoFishThread == thread do
+            local ok, err = pcall(AutoFishStep)
+            if not ok then
+                Runtime.AutoFishPhase = "Error"
+                warn("[CafeHub Fisch]", err)
+            end
+            task.wait(ok and 0.08 or 0.20)
+        end
+    end)
+end
+
+local function setAutoEquip(value)
+    State.AutoEquipRod = value
+    State.AutoEquipRodThread = State.AutoEquipRodThread + 1
+    local thread = State.AutoEquipRodThread
+    if not value then return end
+    task.spawn(function()
+        while IsCurrentRun() and State.AutoEquipRod and State.AutoEquipRodThread == thread do
+            local target = GetTargetRod()
+            if target and target ~= "" and target ~= "None" and not IsRodEquipped(target) then
+                pcall(EquipRod, target)
+            end
+            task.wait(0.45)
+        end
+    end)
+end
+
+-- ================= CAFE HUB UI =================
 local Main = Make("Frame", {
     Name = "Main",
     Size = UDim2.fromOffset(610, 390),
@@ -75,7 +873,6 @@ local Scale = Instance.new("UIScale")
 Scale.Scale = UserInputService.TouchEnabled and 0.82 or 1
 Scale.Parent = Main
 
--- Header
 local Header = Make("Frame", {
     Name = "Header",
     Size = UDim2.new(1, 0, 0, 58),
@@ -84,38 +881,59 @@ local Header = Make("Frame", {
 }, Main)
 
 Make("TextLabel", {
-    BackgroundTransparency = 1, Position = UDim2.fromOffset(18, 8),
-    Size = UDim2.fromOffset(190, 25), Font = Enum.Font.GothamBold,
-    Text = "CAFE HUB", TextColor3 = Theme.Text, TextSize = 19,
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(18, 8),
+    Size = UDim2.fromOffset(220, 25),
+    Font = Enum.Font.GothamBold,
+    Text = "CAFE HUB",
+    TextColor3 = Theme.Text,
+    TextSize = 19,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, Header)
 
 Make("TextLabel", {
-    BackgroundTransparency = 1, Position = UDim2.fromOffset(19, 32),
-    Size = UDim2.fromOffset(220, 16), Font = Enum.Font.Gotham,
-    Text = "REDZ-INSPIRED INTERFACE", TextColor3 = Theme.Muted, TextSize = 9,
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(19, 32),
+    Size = UDim2.fromOffset(240, 16),
+    Font = Enum.Font.Gotham,
+    Text = "FISCH • REDZ-INSPIRED INTERFACE",
+    TextColor3 = Theme.Muted,
+    TextSize = 9,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, Header)
 
 local Close = Make("TextButton", {
-    Size = UDim2.fromOffset(32, 30), Position = UDim2.new(1, -44, 0, 14),
-    BackgroundColor3 = Theme.Panel2, BorderSizePixel = 0, Text = "×",
-    TextColor3 = Theme.Text, TextSize = 22, Font = Enum.Font.Gotham,
+    Name = "Close",
+    Size = UDim2.fromOffset(32, 30),
+    Position = UDim2.new(1, -44, 0, 14),
+    BackgroundColor3 = Theme.Panel2,
+    BorderSizePixel = 0,
+    Text = "×",
+    TextColor3 = Theme.Text,
+    TextSize = 22,
+    Font = Enum.Font.Gotham,
 }, Header)
 Corner(Close, 8)
 
 local Minimize = Make("TextButton", {
-    Size = UDim2.fromOffset(32, 30), Position = UDim2.new(1, -82, 0, 14),
-    BackgroundColor3 = Theme.Panel2, BorderSizePixel = 0, Text = "—",
-    TextColor3 = Theme.Text, TextSize = 18, Font = Enum.Font.Gotham,
+    Name = "Minimize",
+    Size = UDim2.fromOffset(32, 30),
+    Position = UDim2.new(1, -82, 0, 14),
+    BackgroundColor3 = Theme.Panel2,
+    BorderSizePixel = 0,
+    Text = "—",
+    TextColor3 = Theme.Text,
+    TextSize = 18,
+    Font = Enum.Font.Gotham,
 }, Header)
 Corner(Minimize, 8)
 
--- Sidebar
 local Sidebar = Make("Frame", {
+    Name = "Sidebar",
     Position = UDim2.fromOffset(0, 58),
     Size = UDim2.new(0, 154, 1, -58),
-    BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+    BackgroundColor3 = Theme.Panel,
+    BorderSizePixel = 0,
 }, Main)
 
 local SidePadding = Instance.new("UIPadding")
@@ -129,32 +947,44 @@ SideList.Padding = UDim.new(0, 7)
 SideList.SortOrder = Enum.SortOrder.LayoutOrder
 SideList.Parent = Sidebar
 
--- Content
 local Content = Make("Frame", {
+    Name = "Content",
     Position = UDim2.fromOffset(154, 58),
     Size = UDim2.new(1, -154, 1, -58),
-    BackgroundColor3 = Theme.Background, BorderSizePixel = 0,
+    BackgroundColor3 = Theme.Background,
+    BorderSizePixel = 0,
 }, Main)
 
 local PageTitle = Make("TextLabel", {
-    BackgroundTransparency = 1, Position = UDim2.fromOffset(19, 13),
-    Size = UDim2.new(1, -38, 0, 27), Font = Enum.Font.GothamBold,
-    Text = "MAIN", TextColor3 = Theme.Text, TextSize = 17,
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(19, 13),
+    Size = UDim2.new(1, -38, 0, 27),
+    Font = Enum.Font.GothamBold,
+    Text = "FISHING",
+    TextColor3 = Theme.Text,
+    TextSize = 17,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, Content)
 
 local PageHint = Make("TextLabel", {
-    BackgroundTransparency = 1, Position = UDim2.fromOffset(20, 39),
-    Size = UDim2.new(1, -40, 0, 18), Font = Enum.Font.Gotham,
-    Text = "", TextColor3 = Theme.Muted, TextSize = 10,
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(20, 39),
+    Size = UDim2.new(1, -40, 0, 18),
+    Font = Enum.Font.Gotham,
+    Text = "Ready",
+    TextColor3 = Theme.Muted,
+    TextSize = 10,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, Content)
 
 local PageHolder = Make("ScrollingFrame", {
+    Name = "PageHolder",
     Position = UDim2.fromOffset(18, 67),
     Size = UDim2.new(1, -36, 1, -82),
-    BackgroundTransparency = 1, BorderSizePixel = 0,
-    ScrollBarThickness = 3, ScrollBarImageColor3 = Theme.Accent,
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 3,
+    ScrollBarImageColor3 = Theme.Accent,
     CanvasSize = UDim2.new(0, 0, 0, 0),
     AutomaticCanvasSize = Enum.AutomaticSize.Y,
 }, Content)
@@ -178,9 +1008,12 @@ end
 
 local function Section(text)
     return Make("TextLabel", {
-        BackgroundTransparency = 1, Size = UDim2.new(1, -4, 0, 22),
-        Font = Enum.Font.GothamBold, Text = text,
-        TextColor3 = Theme.Accent, TextSize = 11,
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, -4, 0, 22),
+        Font = Enum.Font.GothamBold,
+        Text = text,
+        TextColor3 = Theme.Accent,
+        TextSize = 11,
         TextXAlignment = Enum.TextXAlignment.Left,
     }, PageHolder)
 end
@@ -188,55 +1021,73 @@ end
 local function InfoCard(title, description)
     local card = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 57),
-        BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+        BackgroundColor3 = Theme.Panel,
+        BorderSizePixel = 0,
     }, PageHolder)
     Corner(card, 9)
     Stroke(card, Theme.Stroke, 1)
+
     Make("TextLabel", {
-        BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 8),
-        Size = UDim2.new(1, -24, 0, 18), Font = Enum.Font.GothamSemibold,
-        Text = title, TextColor3 = Theme.Text, TextSize = 12,
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(12, 8),
+        Size = UDim2.new(1, -24, 0, 18),
+        Font = Enum.Font.GothamSemibold,
+        Text = title,
+        TextColor3 = Theme.Text,
+        TextSize = 12,
         TextXAlignment = Enum.TextXAlignment.Left,
     }, card)
-    Make("TextLabel", {
-        BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 28),
-        Size = UDim2.new(1, -24, 0, 17), Font = Enum.Font.Gotham,
-        Text = description, TextColor3 = Theme.Muted, TextSize = 10,
+
+    local desc = Make("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(12, 28),
+        Size = UDim2.new(1, -24, 0, 17),
+        Font = Enum.Font.Gotham,
+        Text = description,
+        TextColor3 = Theme.Muted,
+        TextSize = 10,
         TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
     }, card)
-    return card
+    return card, desc
 end
 
--- ============ COMPONENTS (bản thật, ghi vào State) ============
-
-local function Toggle(title, initial, onChange)
-    local state = initial and true or false
+local function MakeToggle(title, initial, onChanged)
     local row = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 48),
-        BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+        BackgroundColor3 = Theme.Panel,
+        BorderSizePixel = 0,
     }, PageHolder)
     Corner(row, 9)
     Stroke(row, Theme.Stroke, 1)
 
     Make("TextLabel", {
-        BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 0),
-        Size = UDim2.new(1, -80, 1, 0), Font = Enum.Font.GothamSemibold,
-        Text = title, TextColor3 = Theme.Text, TextSize = 11,
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(12, 0),
+        Size = UDim2.new(1, -80, 1, 0),
+        Font = Enum.Font.GothamSemibold,
+        Text = title,
+        TextColor3 = Theme.Text,
+        TextSize = 11,
         TextXAlignment = Enum.TextXAlignment.Left,
     }, row)
 
+    local state = initial == true
     local toggle = Make("TextButton", {
         Size = UDim2.fromOffset(43, 23),
         Position = UDim2.new(1, -56, 0.5, -11),
         BackgroundColor3 = state and Theme.Accent or Theme.Panel2,
-        BorderSizePixel = 0, Text = "", AutoButtonColor = false,
+        BorderSizePixel = 0,
+        Text = "",
+        AutoButtonColor = false,
     }, row)
     Corner(toggle, 20)
 
     local knob = Make("Frame", {
         Size = UDim2.fromOffset(17, 17),
         Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3),
-        BackgroundColor3 = Theme.Text, BorderSizePixel = 0,
+        BackgroundColor3 = Theme.Text,
+        BorderSizePixel = 0,
     }, toggle)
     Corner(knob, 20)
 
@@ -248,41 +1099,28 @@ local function Toggle(title, initial, onChange)
         TweenService:Create(knob, TweenInfo.new(0.15), {
             Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3)
         }):Play()
-        if onChange then onChange(state) end
+        if onChanged then onChanged(state) end
     end)
-    return row
 end
 
-local function Button(title, onClick)
-    local button = Make("TextButton", {
-        Size = UDim2.new(1, -4, 0, 40),
-        BackgroundColor3 = Theme.AccentDark, BorderSizePixel = 0,
-        Font = Enum.Font.GothamBold, Text = title,
-        TextColor3 = Theme.Text, TextSize = 11,
-    }, PageHolder)
-    Corner(button, 9)
-    button.Activated:Connect(function()
-        if onClick then onClick() end
-    end)
-    return button
-end
-
-local function Dropdown(title, options, current, onSelect)
+local function MakeDropdown(title, options, currentValue, onSelect)
     local opened = false
-    local idx = current or 1
-
     local holder = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 45),
-        BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+        BackgroundColor3 = Theme.Panel,
+        BorderSizePixel = 0,
         ClipsDescendants = true,
     }, PageHolder)
     Corner(holder, 9)
     Stroke(holder, Theme.Stroke, 1)
 
     local top = Make("TextButton", {
-        Size = UDim2.new(1, 0, 0, 45), BackgroundTransparency = 1,
-        Text = title .. "     ▾", Font = Enum.Font.GothamSemibold,
-        TextColor3 = Theme.Text, TextSize = 11,
+        Size = UDim2.new(1, 0, 0, 45),
+        BackgroundTransparency = 1,
+        Text = title .. "  •  " .. tostring(currentValue) .. "     ▾",
+        Font = Enum.Font.GothamSemibold,
+        TextColor3 = Theme.Text,
+        TextSize = 11,
         TextXAlignment = Enum.TextXAlignment.Left,
     }, holder)
     local pad = Instance.new("UIPadding")
@@ -292,134 +1130,131 @@ local function Dropdown(title, options, current, onSelect)
     top.Activated:Connect(function()
         opened = not opened
         holder.Size = opened and UDim2.new(1, -4, 0, 45 + #options * 31) or UDim2.new(1, -4, 0, 45)
-        top.Text = title .. (opened and "     ▴" or "     ▾")
     end)
 
     for i, option in ipairs(options) do
         local item = Make("TextButton", {
             Position = UDim2.fromOffset(0, 45 + (i - 1) * 31),
             Size = UDim2.new(1, 0, 0, 31),
-            BackgroundColor3 = Theme.Panel2, BorderSizePixel = 0,
-            Text = "     " .. option, TextColor3 = Theme.Muted,
-            TextSize = 10, Font = Enum.Font.Gotham,
+            BackgroundColor3 = Theme.Panel2,
+            BorderSizePixel = 0,
+            Text = "     " .. tostring(option),
+            TextColor3 = Theme.Muted,
+            TextSize = 10,
+            Font = Enum.Font.Gotham,
             TextXAlignment = Enum.TextXAlignment.Left,
         }, holder)
         item.Activated:Connect(function()
-            idx = i
-            top.Text = title .. "  •  " .. options[idx] .. "     ▾"
+            top.Text = title .. "  •  " .. tostring(option) .. "     ▾"
             opened = false
             holder.Size = UDim2.new(1, -4, 0, 45)
-            if onSelect then onSelect(options[idx], i) end
+            if onSelect then onSelect(option) end
         end)
     end
 end
 
-local function Slider(title, min, max, value, onChange)
+local function MakeSlider(title, minVal, maxVal, initial, onChanged)
+    local value = math.clamp(initial, minVal, maxVal)
     local holder = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 62),
-        BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+        BackgroundColor3 = Theme.Panel,
+        BorderSizePixel = 0,
     }, PageHolder)
     Corner(holder, 9)
     Stroke(holder, Theme.Stroke, 1)
 
     local label = Make("TextLabel", {
-        BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 7),
-        Size = UDim2.new(1, -24, 0, 18), Font = Enum.Font.GothamSemibold,
-        Text = title .. "  •  " .. value, TextColor3 = Theme.Text, TextSize = 11,
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(12, 7),
+        Size = UDim2.new(1, -24, 0, 18),
+        Font = Enum.Font.GothamSemibold,
+        Text = title .. "  •  " .. tostring(value),
+        TextColor3 = Theme.Text,
+        TextSize = 11,
         TextXAlignment = Enum.TextXAlignment.Left,
     }, holder)
 
     local bar = Make("Frame", {
         Position = UDim2.fromOffset(12, 37),
         Size = UDim2.new(1, -24, 0, 6),
-        BackgroundColor3 = Theme.Panel2, BorderSizePixel = 0,
+        BackgroundColor3 = Theme.Panel2,
+        BorderSizePixel = 0,
     }, holder)
     Corner(bar, 10)
 
+    local pct0 = (value - minVal) / math.max(1, maxVal - minVal)
     local fill = Make("Frame", {
-        Size = UDim2.new((value - min) / (max - min), 0, 1, 0),
-        BackgroundColor3 = Theme.Accent, BorderSizePixel = 0,
+        Size = UDim2.new(pct0, 0, 1, 0),
+        BackgroundColor3 = Theme.Accent,
+        BorderSizePixel = 0,
     }, bar)
     Corner(fill, 10)
 
     local hit = Make("TextButton", {
-        Size = UDim2.new(1, 0, 0, 24), Position = UDim2.fromOffset(0, -9),
-        BackgroundTransparency = 1, Text = "",
+        Size = UDim2.new(1, 0, 0, 24),
+        Position = UDim2.fromOffset(0, -9),
+        BackgroundTransparency = 1,
+        Text = "",
     }, bar)
 
+    local sliding = false
     local function setFromX(x)
-        local pct = math.clamp((x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
-        local v = math.floor(min + pct * (max - min) + 0.5)
-        fill.Size = UDim2.new(pct, 0, 1, 0)
-        label.Text = title .. "  •  " .. v
-        if onChange then onChange(v) end
+        local pct = math.clamp((x - bar.AbsolutePosition.X) / math.max(1, bar.AbsoluteSize.X), 0, 1)
+        value = math.floor(minVal + pct * (maxVal - minVal) + 0.5)
+        fill.Size = UDim2.new((value - minVal) / math.max(1, maxVal - minVal), 0, 1, 0)
+        label.Text = title .. "  •  " .. tostring(value)
+        if onChanged then onChanged(value) end
     end
 
-    hit.Activated:Connect(function()
-        setFromX(UserInputService:GetMouseLocation().X)
-    end)
     hit.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.Touch then
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            sliding = true
             setFromX(input.Position.X)
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            setFromX(input.Position.X)
+        end
+    end)
+    connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            sliding = false
         end
     end)
 end
 
--- ============ PAGES ============
-
 local pages = {
-    {name = "⌂  Main", title = "MAIN"},
-    {name = "⚔  Farm", title = "FARM"},
-    {name = "✦  PvP", title = "PVP"},
-    {name = "⚑  Quest", title = "QUEST"},
-    {name = "◈  Sea", title = "SEA"},
-    {name = "◇  Shop", title = "SHOP"},
-    {name = "⚙  Settings", title = "SETTINGS"},
+    { name = "🎣  Fishing", title = "FISHING" },
+    { name = "⚙  Settings", title = "SETTINGS" },
 }
 
+local statusDescLabel
 local function BuildPage(index)
     ClearPage()
+    statusDescLabel = nil
     local page = pages[index]
     PageTitle.Text = page.title
-    PageHint.Text = "Giao diện mẫu — các nút chỉ minh họa UI"
 
     if index == 1 then
-        Section("WELCOME")
-        InfoCard("Welcome to Cafe Hub", "Redz-inspired clean interface")
-        InfoCard("Status", "UI loaded successfully")
-    elseif index == 2 then
-        Section("FARMING")
-        Toggle("Auto Fish", Env.AxonicFischState and Env.AxonicFischState.AutoFish, function(v)
-            if Env.AxonicFischState then Env.AxonicFischState.AutoFish = v end
+        Section("AUTO FISHING")
+        _, statusDescLabel = InfoCard("Live Status", "Ready")
+        MakeToggle("Auto Fish", State.AutoFish, setAutoFish)
+        MakeDropdown("Catch Speed", { "Adaptive", "Fast" }, State.CatchSpeed, function(opt)
+            State.CatchSpeed = opt
         end)
-        Slider("Cast Power", 10, 100, Env.AxonicFischState and Env.AxonicFischState.CastPower or 85, function(v)
-            if Env.AxonicFischState then Env.AxonicFischState.CastPower = v end
+        MakeSlider("Cast Power", 10, 100, State.CastPower, function(val)
+            State.CastPower = val
         end)
-        Dropdown("Catch Speed", {"Adaptive", "Fast"},
-            Env.AxonicFischState and Env.AxonicFischState.CatchSpeed == "Fast" and 2 or 1,
-            function(name)
-                if Env.AxonicFischState then Env.AxonicFischState.CatchSpeed = name end
-            end)
-        Toggle("Auto Equip Rod", Env.AxonicFischState and Env.AxonicFischState.AutoEquipRod, function(v)
-            if Env.AxonicFischState then Env.AxonicFischState.AutoEquipRod = v end
-        end)
-    elseif index == 7 then
-        Section("INTERFACE")
-        Toggle("Anti Stuck", Env.AxonicFischState and Env.AxonicFischState.AntiStuck, function(v)
-            if Env.AxonicFischState then Env.AxonicFischState.AntiStuck = v end
-        end)
-        Slider("Anti Stuck Seconds", 5, 60, Env.AxonicFischState and Env.AxonicFischState.AntiStuckSeconds or 18, function(v)
-            if Env.AxonicFischState then Env.AxonicFischState.AntiStuckSeconds = v end
-        end)
+        MakeToggle("Auto Equip Rod", State.AutoEquipRod, setAutoEquip)
     else
-        Section(" " .. page.title .. " OPTIONS")
-        InfoCard("Coming soon", "This tab is an empty UI placeholder")
+        Section("PROTECTION")
+        MakeToggle("Anti-Stuck", State.AntiStuck, function(v) State.AntiStuck = v end)
+        MakeSlider("Anti-Stuck Seconds", 8, 45, State.AntiStuckSeconds, function(v) State.AntiStuckSeconds = v end)
     end
 end
 
-local selectedTab
-local tabButtons = {}
-
+local selectedTab, tabButtons = nil, {}
 local function SelectPage(index)
     if selectedTab == index then return end
     selectedTab = index
@@ -435,45 +1270,76 @@ for i, page in ipairs(pages) do
     local button = Make("TextButton", {
         Name = "Tab_" .. i,
         Size = UDim2.new(1, 0, 0, 37),
-        BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
-        Font = Enum.Font.GothamSemibold, Text = page.name,
-        TextColor3 = Theme.Muted, TextSize = 11,
+        BackgroundColor3 = Theme.Panel,
+        BorderSizePixel = 0,
+        Font = Enum.Font.GothamSemibold,
+        Text = page.name,
+        TextColor3 = Theme.Muted,
+        TextSize = 11,
         TextXAlignment = Enum.TextXAlignment.Left,
-        AutoButtonColor = false, LayoutOrder = i,
+        AutoButtonColor = false,
+        LayoutOrder = i,
     }, Sidebar)
     Corner(button, 8)
-    local padding = Instance.new("UIPadding")
-    padding.PaddingLeft = UDim.new(0, 11)
-    padding.Parent = button
+    local pad = Instance.new("UIPadding")
+    pad.PaddingLeft = UDim.new(0, 11)
+    pad.Parent = button
     button.Activated:Connect(function() SelectPage(i) end)
     tabButtons[i] = button
 end
 
 -- Drag
-local dragging, dragStart, startPosition
+local dragging, dragStart, startPosition = false
 Header.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
         dragging = true
         dragStart = input.Position
         startPosition = Main.Position
     end
 end)
-UserInputService.InputChanged:Connect(function(input)
-    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-        or input.UserInputType == Enum.UserInputType.Touch) then
+connect(UserInputService.InputChanged, function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
         local delta = input.Position - dragStart
-        Main.Position = UDim2.new(
-            startPosition.X.Scale, startPosition.X.Offset + delta.X,
-            startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+        Main.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X, startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
     end
 end)
-UserInputService.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
+connect(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
         dragging = false
     end
 end)
+
+-- Status loop
+local statusElapsed = 0
+connect(RunService.Heartbeat, function(dt)
+    statusElapsed += dt
+    if statusElapsed < 0.125 then return end
+    statusElapsed = 0
+    local text = State.AutoFish and (Runtime.AutoFishPhase .. " | " .. Runtime.LastCastMethod) or "Ready"
+    PageHint.Text = text
+    if statusDescLabel and statusDescLabel.Parent then
+        statusDescLabel.Text = text
+    end
+end)
+
+local function Cleanup()
+    State.AutoFish = false
+    State.AutoFishThread += 1
+    State.AutoEquipRod = false
+    State.AutoEquipRodThread += 1
+    ReleaseCastInput()
+    RestoreMinigameSpeed()
+    pcall(function() RunService:UnbindFromRenderStep(ReelBindName) end)
+    for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
+    table.clear(Connections)
+    if ScreenGui.Parent then ScreenGui:Destroy() end
+    if Environment.CafeHubFischRun == ThisRun then
+        Environment.CafeHubFischRun = nil
+        Environment.CafeHubFischCleanup = nil
+    end
+end
+
+Environment.CafeHubFischCleanup = Cleanup
 
 local minimized = false
 Minimize.Activated:Connect(function()
@@ -483,9 +1349,12 @@ Minimize.Activated:Connect(function()
     Main.Size = minimized and UDim2.fromOffset(220, 58) or UDim2.fromOffset(610, 390)
     Minimize.Text = minimized and "+" or "—"
 end)
+Close.Activated:Connect(Cleanup)
 
-Close.Activated:Connect(function()
-    ScreenGui:Destroy()
+connect(UserInputService.InputBegan, function(input, processed)
+    if not processed and input.KeyCode == Enum.KeyCode.RightShift then
+        ScreenGui.Enabled = not ScreenGui.Enabled
+    end
 end)
 
 SelectPage(1)
