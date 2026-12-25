@@ -1,6 +1,6 @@
 --[[
-    CAFE HUB | FISCH PORT
-    Gộp logic Auto Fish (Axonic Fisch) vào giao diện Cafe Hub.
+    LARP | FISCH PORT
+    Gộp logic Auto Fish (Axonic Fisch) vào giao diện LARP.
 ]]
 
 if not game:IsLoaded() then
@@ -53,6 +53,10 @@ local Theme = {
     Stroke = Color3.fromRGB(53, 57, 70),
     Green = Color3.fromRGB(75, 190, 125),
 }
+
+-- Nền: thử link GitHub trước, không được thì dùng asset ID (để "" nếu không dùng ảnh)
+local BackgroundImage = "https://raw.githubusercontent.com/concakmaybeo-bot/Kirito/main/Test.jpg"
+local BackgroundAssetId = "" -- dán rbxassetid://... của bạn vào đây nếu link không chạy
 
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "CafeHub_UI"
@@ -834,7 +838,7 @@ local function setAutoFish(value)
             local ok, err = pcall(AutoFishStep)
             if not ok then
                 Runtime.AutoFishPhase = "Error"
-                warn("[CafeHub Fisch]", err)
+                warn("[LARP Fisch]", err)
             end
             task.wait(ok and 0.08 or 0.20)
         end
@@ -857,17 +861,42 @@ local function setAutoEquip(value)
     end)
 end
 
--- ================= CAFE HUB UI =================
+-- ================= LARP UI =================
 local Main = Make("Frame", {
     Name = "Main",
     Size = UDim2.fromOffset(610, 390),
     Position = UDim2.new(0.5, -305, 0.5, -195),
     BackgroundColor3 = Theme.Background,
+    BackgroundTransparency = 0.12,
     BorderSizePixel = 0,
     ClipsDescendants = true,
 }, ScreenGui)
 Corner(Main, 14)
 Stroke(Main, Theme.Stroke, 1)
+
+-- Ảnh nền: thử link GitHub trước, không được thì dùng asset ID
+do
+    local img = Instance.new("Image")
+    img.Name = "Background"
+    img.Size = UDim2.fromScale(1, 1)
+    img.BackgroundTransparency = 1
+    img.ScaleType = Enum.ScaleType.Crop
+    img.ImageTransparency = 0.15
+    img.BorderSizePixel = 0
+    img.ZIndex = 0
+    img.Parent = Main
+
+    local loaded = false
+    if BackgroundImage ~= "" then
+        loaded = pcall(function() img.Image = BackgroundImage end)
+    end
+    if not loaded and BackgroundAssetId ~= "" then
+        pcall(function() img.Image = BackgroundAssetId end)
+    end
+    if not loaded and BackgroundAssetId == "" then
+        img:Destroy()
+    end
+end
 
 local Scale = Instance.new("UIScale")
 Scale.Scale = UserInputService.TouchEnabled and 0.82 or 1
@@ -877,6 +906,7 @@ local Header = Make("Frame", {
     Name = "Header",
     Size = UDim2.new(1, 0, 0, 58),
     BackgroundColor3 = Theme.Panel,
+    BackgroundTransparency = 0.15,
     BorderSizePixel = 0,
 }, Main)
 
@@ -885,7 +915,7 @@ Make("TextLabel", {
     Position = UDim2.fromOffset(18, 8),
     Size = UDim2.fromOffset(220, 25),
     Font = Enum.Font.GothamBold,
-    Text = "CAFE HUB",
+    Text = "LARP",
     TextColor3 = Theme.Text,
     TextSize = 19,
     TextXAlignment = Enum.TextXAlignment.Left,
@@ -896,7 +926,7 @@ Make("TextLabel", {
     Position = UDim2.fromOffset(19, 32),
     Size = UDim2.fromOffset(240, 16),
     Font = Enum.Font.Gotham,
-    Text = "FISCH • REDZ-INSPIRED INTERFACE",
+    Text = "FISCH • UI BY NHI007726",
     TextColor3 = Theme.Muted,
     TextSize = 9,
     TextXAlignment = Enum.TextXAlignment.Left,
@@ -933,6 +963,7 @@ local Sidebar = Make("Frame", {
     Position = UDim2.fromOffset(0, 58),
     Size = UDim2.new(0, 154, 1, -58),
     BackgroundColor3 = Theme.Panel,
+    BackgroundTransparency = 0.15,
     BorderSizePixel = 0,
 }, Main)
 
@@ -952,6 +983,7 @@ local Content = Make("Frame", {
     Position = UDim2.fromOffset(154, 58),
     Size = UDim2.new(1, -154, 1, -58),
     BackgroundColor3 = Theme.Background,
+    BackgroundTransparency = 0.12,
     BorderSizePixel = 0,
 }, Main)
 
@@ -1022,6 +1054,7 @@ local function InfoCard(title, description)
     local card = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 57),
         BackgroundColor3 = Theme.Panel,
+        BackgroundTransparency = 0.15,
         BorderSizePixel = 0,
     }, PageHolder)
     Corner(card, 9)
@@ -1056,6 +1089,7 @@ local function MakeToggle(title, initial, onChanged)
     local row = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 48),
         BackgroundColor3 = Theme.Panel,
+        BackgroundTransparency = 0.15,
         BorderSizePixel = 0,
     }, PageHolder)
     Corner(row, 9)
@@ -1108,6 +1142,7 @@ local function MakeDropdown(title, options, currentValue, onSelect)
     local holder = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 45),
         BackgroundColor3 = Theme.Panel,
+        BackgroundTransparency = 0.15,
         BorderSizePixel = 0,
         ClipsDescendants = true,
     }, PageHolder)
@@ -1158,6 +1193,7 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
     local holder = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 62),
         BackgroundColor3 = Theme.Panel,
+        BackgroundTransparency = 0.15,
         BorderSizePixel = 0,
     }, PageHolder)
     Corner(holder, 9)
