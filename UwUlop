@@ -26,18 +26,18 @@ local Environment = (type(getgenv) == "function" and getgenv()) or _G
 if type(Environment.AxonicFischCleanup) == "function" then
     pcall(Environment.AxonicFischCleanup)
 end
-if type(Environment.CafeHubFischCleanup) == "function" then
-    pcall(Environment.CafeHubFischCleanup)
+if type(Environment.LarpFischCleanup) == "function" then
+    pcall(Environment.LarpFischCleanup)
 end
 
 local ThisRun = {}
-Environment.CafeHubFischRun = ThisRun
+Environment.LarpFischRun = ThisRun
 local function IsCurrentRun()
-    return Environment.CafeHubFischRun == ThisRun
+    return Environment.LarpFischRun == ThisRun
 end
 
 -- Xóa bản UI cũ
-local old = PlayerGui:FindFirstChild("CafeHub_UI")
+local old = PlayerGui:FindFirstChild("Larp_UI")
 if old then
     old:Destroy()
 end
@@ -54,12 +54,14 @@ local Theme = {
     Green = Color3.fromRGB(75, 190, 125),
 }
 
--- Nền: thử link GitHub trước, không được thì dùng asset ID (để "" nếu không dùng ảnh)
-local BackgroundImage = "https://raw.githubusercontent.com/concakmaybeo-bot/Kirito/main/Test.jpg"
-local BackgroundAssetId = "" -- dán rbxassetid://... của bạn vào đây nếu link không chạy
+local BackgroundConfig = {
+    ImageId = "", -- VD: "rbxassetid://1234567890"
+    Transparency = 0.65,
+    OverlayTransparency = 0.35,
+}
 
 local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "CafeHub_UI"
+ScreenGui.Name = "Larp_UI"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.IgnoreGuiInset = true
 ScreenGui.DisplayOrder = 102
@@ -96,6 +98,20 @@ local function Make(className, properties, parent)
     end
     obj.Parent = parent
     return obj
+end
+
+local function NormalizeAssetId(raw)
+    if type(raw) ~= "string" then return "" end
+    local trimmed = raw:match("^%s*(.-)%s*$") or ""
+    if trimmed == "" then return "" end
+    if trimmed:match("^rbxassetid://") or trimmed:match("^rbxthumb://") then
+        return trimmed
+    end
+    local digits = trimmed:match("(%d+)")
+    if digits then
+        return "rbxassetid://" .. digits
+    end
+    return trimmed
 end
 
 -- Game modules (bọc pcall để không crash nếu đổi đường dẫn)
@@ -163,7 +179,7 @@ local function RestoreMinigameSpeed()
     end)
 end
 
-local ReelBindName = "CafeHubFischReel_" .. tostring(math.random(100000, 999999))
+local ReelBindName = "LarpFischReel_" .. tostring(math.random(100000, 999999))
 
 local function GetOwnedRods()
     local Options = {}
@@ -867,35 +883,51 @@ local Main = Make("Frame", {
     Size = UDim2.fromOffset(610, 390),
     Position = UDim2.new(0.5, -305, 0.5, -195),
     BackgroundColor3 = Theme.Background,
-    BackgroundTransparency = 0.12,
     BorderSizePixel = 0,
     ClipsDescendants = true,
 }, ScreenGui)
 Corner(Main, 14)
 Stroke(Main, Theme.Stroke, 1)
 
--- Ảnh nền: thử link GitHub trước, không được thì dùng asset ID
-do
-    local img = Instance.new("Image")
-    img.Name = "Background"
-    img.Size = UDim2.fromScale(1, 1)
-    img.BackgroundTransparency = 1
-    img.ScaleType = Enum.ScaleType.Crop
-    img.ImageTransparency = 0.15
-    img.BorderSizePixel = 0
-    img.ZIndex = 0
-    img.Parent = Main
+local BgImage = Make("ImageLabel", {
+    Name = "BgImage",
+    Size = UDim2.fromScale(1, 1),
+    Position = UDim2.fromScale(0, 0),
+    BackgroundTransparency = 1,
+    Image = NormalizeAssetId(BackgroundConfig.ImageId),
+    ImageTransparency = BackgroundConfig.Transparency,
+    ScaleType = Enum.ScaleType.Crop,
+    ZIndex = 0,
+    Visible = NormalizeAssetId(BackgroundConfig.ImageId) ~= "",
+}, Main)
 
-    local loaded = false
-    if BackgroundImage ~= "" then
-        loaded = pcall(function() img.Image = BackgroundImage end)
+local BgOverlay = Make("Frame", {
+    Name = "BgOverlay",
+    Size = UDim2.fromScale(1, 1),
+    Position = UDim2.fromScale(0, 0),
+    BackgroundColor3 = Theme.Background,
+    BackgroundTransparency = BackgroundConfig.OverlayTransparency,
+    BorderSizePixel = 0,
+    ZIndex = 1,
+    Visible = BgImage.Visible,
+}, Main)
+
+local function ApplyBackground(rawId, imgTransparency, overlayTransparency)
+    local asset = NormalizeAssetId(rawId)
+    BackgroundConfig.ImageId = asset
+    if type(imgTransparency) == "number" then
+        BackgroundConfig.Transparency = math.clamp(imgTransparency, 0, 1)
     end
-    if not loaded and BackgroundAssetId ~= "" then
-        pcall(function() img.Image = BackgroundAssetId end)
+    if type(overlayTransparency) == "number" then
+        BackgroundConfig.OverlayTransparency = math.clamp(overlayTransparency, 0, 1)
     end
-    if not loaded and BackgroundAssetId == "" then
-        img:Destroy()
-    end
+
+    local hasImg = asset ~= ""
+    BgImage.Image = asset
+    BgImage.ImageTransparency = BackgroundConfig.Transparency
+    BgImage.Visible = hasImg
+    BgOverlay.BackgroundTransparency = BackgroundConfig.OverlayTransparency
+    BgOverlay.Visible = hasImg
 end
 
 local Scale = Instance.new("UIScale")
@@ -908,6 +940,7 @@ local Header = Make("Frame", {
     BackgroundColor3 = Theme.Panel,
     BackgroundTransparency = 0.15,
     BorderSizePixel = 0,
+    ZIndex = 2,
 }, Main)
 
 Make("TextLabel", {
@@ -919,17 +952,19 @@ Make("TextLabel", {
     TextColor3 = Theme.Text,
     TextSize = 19,
     TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 3,
 }, Header)
 
 Make("TextLabel", {
     BackgroundTransparency = 1,
     Position = UDim2.fromOffset(19, 32),
-    Size = UDim2.fromOffset(240, 16),
+    Size = UDim2.fromOffset(260, 16),
     Font = Enum.Font.Gotham,
-    Text = "FISCH • UI BY NHI007726",
+    Text = "fisch • ui by nhi007726",
     TextColor3 = Theme.Muted,
     TextSize = 9,
     TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 3,
 }, Header)
 
 local Close = Make("TextButton", {
@@ -942,6 +977,7 @@ local Close = Make("TextButton", {
     TextColor3 = Theme.Text,
     TextSize = 22,
     Font = Enum.Font.Gotham,
+    ZIndex = 3,
 }, Header)
 Corner(Close, 8)
 
@@ -955,6 +991,7 @@ local Minimize = Make("TextButton", {
     TextColor3 = Theme.Text,
     TextSize = 18,
     Font = Enum.Font.Gotham,
+    ZIndex = 3,
 }, Header)
 Corner(Minimize, 8)
 
@@ -963,8 +1000,9 @@ local Sidebar = Make("Frame", {
     Position = UDim2.fromOffset(0, 58),
     Size = UDim2.new(0, 154, 1, -58),
     BackgroundColor3 = Theme.Panel,
-    BackgroundTransparency = 0.15,
+    BackgroundTransparency = 0.2,
     BorderSizePixel = 0,
+    ZIndex = 2,
 }, Main)
 
 local SidePadding = Instance.new("UIPadding")
@@ -983,8 +1021,9 @@ local Content = Make("Frame", {
     Position = UDim2.fromOffset(154, 58),
     Size = UDim2.new(1, -154, 1, -58),
     BackgroundColor3 = Theme.Background,
-    BackgroundTransparency = 0.12,
+    BackgroundTransparency = 0.45,
     BorderSizePixel = 0,
+    ZIndex = 2,
 }, Main)
 
 local PageTitle = Make("TextLabel", {
@@ -996,6 +1035,7 @@ local PageTitle = Make("TextLabel", {
     TextColor3 = Theme.Text,
     TextSize = 17,
     TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 3,
 }, Content)
 
 local PageHint = Make("TextLabel", {
@@ -1007,6 +1047,7 @@ local PageHint = Make("TextLabel", {
     TextColor3 = Theme.Muted,
     TextSize = 10,
     TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 3,
 }, Content)
 
 local PageHolder = Make("ScrollingFrame", {
@@ -1019,6 +1060,7 @@ local PageHolder = Make("ScrollingFrame", {
     ScrollBarImageColor3 = Theme.Accent,
     CanvasSize = UDim2.new(0, 0, 0, 0),
     AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ZIndex = 3,
 }, Content)
 
 local PageLayout = Instance.new("UIListLayout")
@@ -1054,7 +1096,7 @@ local function InfoCard(title, description)
     local card = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 57),
         BackgroundColor3 = Theme.Panel,
-        BackgroundTransparency = 0.15,
+        BackgroundTransparency = 0.18,
         BorderSizePixel = 0,
     }, PageHolder)
     Corner(card, 9)
@@ -1089,7 +1131,7 @@ local function MakeToggle(title, initial, onChanged)
     local row = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 48),
         BackgroundColor3 = Theme.Panel,
-        BackgroundTransparency = 0.15,
+        BackgroundTransparency = 0.18,
         BorderSizePixel = 0,
     }, PageHolder)
     Corner(row, 9)
@@ -1142,7 +1184,7 @@ local function MakeDropdown(title, options, currentValue, onSelect)
     local holder = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 45),
         BackgroundColor3 = Theme.Panel,
-        BackgroundTransparency = 0.15,
+        BackgroundTransparency = 0.18,
         BorderSizePixel = 0,
         ClipsDescendants = true,
     }, PageHolder)
@@ -1193,7 +1235,7 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
     local holder = Make("Frame", {
         Size = UDim2.new(1, -4, 0, 62),
         BackgroundColor3 = Theme.Panel,
-        BackgroundTransparency = 0.15,
+        BackgroundTransparency = 0.18,
         BorderSizePixel = 0,
     }, PageHolder)
     Corner(holder, 9)
@@ -1260,6 +1302,64 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
     end)
 end
 
+local function MakeInputRow(title, placeholder, initialText, onApply)
+    local row = Make("Frame", {
+        Size = UDim2.new(1, -4, 0, 76),
+        BackgroundColor3 = Theme.Panel,
+        BackgroundTransparency = 0.18,
+        BorderSizePixel = 0,
+    }, PageHolder)
+    Corner(row, 9)
+    Stroke(row, Theme.Stroke, 1)
+
+    Make("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(12, 7),
+        Size = UDim2.new(1, -24, 0, 18),
+        Font = Enum.Font.GothamSemibold,
+        Text = title,
+        TextColor3 = Theme.Text,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+
+    local box = Make("TextBox", {
+        Position = UDim2.fromOffset(12, 32),
+        Size = UDim2.new(1, -104, 0, 32),
+        BackgroundColor3 = Theme.Panel2,
+        BorderSizePixel = 0,
+        Text = initialText or "",
+        PlaceholderText = placeholder or "",
+        TextColor3 = Theme.Text,
+        PlaceholderColor3 = Theme.Muted,
+        Font = Enum.Font.Gotham,
+        TextSize = 10,
+        ClearTextOnFocus = false,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    Corner(box, 7)
+    local bpad = Instance.new("UIPadding")
+    bpad.PaddingLeft = UDim.new(0, 8)
+    bpad.PaddingRight = UDim.new(0, 8)
+    bpad.Parent = box
+
+    local apply = Make("TextButton", {
+        Position = UDim2.new(1, -84, 0, 32),
+        Size = UDim2.fromOffset(72, 32),
+        BackgroundColor3 = Theme.Accent,
+        BorderSizePixel = 0,
+        Font = Enum.Font.GothamBold,
+        Text = "Apply",
+        TextColor3 = Theme.Text,
+        TextSize = 10,
+    }, row)
+    Corner(apply, 7)
+
+    apply.Activated:Connect(function()
+        if onApply then onApply(box.Text) end
+    end)
+end
+
 local pages = {
     { name = "🎣  Fishing", title = "FISHING" },
     { name = "⚙  Settings", title = "SETTINGS" },
@@ -1284,6 +1384,22 @@ local function BuildPage(index)
         end)
         MakeToggle("Auto Equip Rod", State.AutoEquipRod, setAutoEquip)
     else
+        Section("BACKGROUND IMAGE")
+        MakeInputRow(
+            "Asset ID / rbxassetid",
+            "VD: 1234567890 hoặc rbxassetid://...",
+            BackgroundConfig.ImageId,
+            function(text)
+                ApplyBackground(text, nil, nil)
+            end
+        )
+        MakeSlider("Image Transparency (%)", 0, 100, math.floor(BackgroundConfig.Transparency * 100 + 0.5), function(v)
+            ApplyBackground(BackgroundConfig.ImageId, v / 100, nil)
+        end)
+        MakeSlider("Dark Overlay (%)", 0, 100, math.floor(BackgroundConfig.OverlayTransparency * 100 + 0.5), function(v)
+            ApplyBackground(BackgroundConfig.ImageId, nil, v / 100)
+        end)
+
         Section("PROTECTION")
         MakeToggle("Anti-Stuck", State.AntiStuck, function(v) State.AntiStuck = v end)
         MakeSlider("Anti-Stuck Seconds", 8, 45, State.AntiStuckSeconds, function(v) State.AntiStuckSeconds = v end)
@@ -1307,6 +1423,7 @@ for i, page in ipairs(pages) do
         Name = "Tab_" .. i,
         Size = UDim2.new(1, 0, 0, 37),
         BackgroundColor3 = Theme.Panel,
+        BackgroundTransparency = 0.15,
         BorderSizePixel = 0,
         Font = Enum.Font.GothamSemibold,
         Text = page.name,
@@ -1369,13 +1486,13 @@ local function Cleanup()
     for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
     table.clear(Connections)
     if ScreenGui.Parent then ScreenGui:Destroy() end
-    if Environment.CafeHubFischRun == ThisRun then
-        Environment.CafeHubFischRun = nil
-        Environment.CafeHubFischCleanup = nil
+    if Environment.LarpFischRun == ThisRun then
+        Environment.LarpFischRun = nil
+        Environment.LarpFischCleanup = nil
     end
 end
 
-Environment.CafeHubFischCleanup = Cleanup
+Environment.LarpFischCleanup = Cleanup
 
 local minimized = false
 Minimize.Activated:Connect(function()
