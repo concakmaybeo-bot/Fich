@@ -277,6 +277,7 @@ local State = {
     AutoSell = false,
     AutoSellThread = 0,
     AutoSellDelay = 60,
+    LinkAutoSell = true,
     AntiStuck = true,
     AntiStuckSeconds = 18,
 }
@@ -472,20 +473,27 @@ pcall(HookCatchNotifications)
 local function DismissConfirmSaleGui()
     local hidden = false
     for _, gui in ipairs(PlayerGui:GetChildren()) do
-        if gui:IsA("ScreenGui") and gui.Name ~= "Larp_UI" then
-            local nameLower = gui.Name:lower()
-            if nameLower:find("confirm", 1, true) or nameLower:find("sell", 1, true) then
+        if gui:IsA("ScreenGui") and gui.Name ~= "Larp_UI" and gui.Name ~= "shakeui" then
+            local guiName = gui.Name:lower()
+            if guiName:find("confirm", 1, true) or guiName:find("sale", 1, true) then
                 if gui.Enabled then
                     gui.Enabled = false
                     hidden = true
                 end
             end
             for _, desc in ipairs(gui:GetDescendants()) do
-                if desc:IsA("TextLabel") and desc.Text:find("Confirm Sale", 1, true) then
-                    local frame = desc:FindFirstAncestorOfClass("Frame")
-                    if frame and frame.Visible then
-                        frame.Visible = false
-                        hidden = true
+                if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+                    local t = tostring(desc.Text):lower()
+                    if t:find("confirm sale", 1, true)
+                        or t:find("sell all", 1, true)
+                        or t:find("are you sure", 1, true)
+                        or t:find("confirm", 1, true)
+                    then
+                        local panel = desc:FindFirstAncestorOfClass("Frame") or desc:FindFirstAncestorOfClass("CanvasGroup")
+                        if panel and panel ~= gui and panel.Visible then
+                            panel.Visible = false
+                            hidden = true
+                        end
                     end
                 end
             end
@@ -500,25 +508,29 @@ local function FindSellRemotes()
     end
     local found = {}
     local keywords = { "sellall", "sell_all", "sellinventory", "sell_inventory", "sellfish", "sell" }
+    local blocklist = { "confirm", "dialog", "prompt", "preview", "open", "ui", "gui", "price" }
 
-    local function scanContainer(container)
-        if not container then return end
-        for _, obj in ipairs(container:GetDescendants()) do
-            if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
-                local n = obj.Name:lower()
-                if not n:find("confirm", 1, true) and not n:find("dialog", 1, true) then
-                    for _, kw in ipairs(keywords) do
-                        if n:find(kw, 1, true) then
-                            table.insert(found, obj)
-                            break
-                        end
+    for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+        if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+            local n = obj.Name:lower()
+            local blocked = false
+            for _, b in ipairs(blocklist) do
+                if n:find(b, 1, true) then
+                    blocked = true
+                    break
+                end
+            end
+            if not blocked then
+                for _, kw in ipairs(keywords) do
+                    if n:find(kw, 1, true) then
+                        table.insert(found, obj)
+                        break
                     end
                 end
             end
         end
     end
 
-    scanContainer(ReplicatedStorage)
     Runtime.CachedSellRemotes = found
     return found
 end
@@ -554,8 +566,9 @@ local function InvokeRemoteSell()
         end
     end
 
-    task.delay(0.15, function() pcall(DismissConfirmSaleGui) end)
-    task.delay(0.5, function() pcall(DismissConfirmSaleGui) end)
+    task.delay(0.10, function() pcall(DismissConfirmSaleGui) end)
+    task.delay(0.30, function() pcall(DismissConfirmSaleGui) end)
+    task.delay(0.70, function() pcall(DismissConfirmSaleGui) end)
 
     Runtime.LastSellStatus = triggered and ("Silent sell @ " .. os.date("%H:%M:%S")) or "No sell remote"
     Runtime.SellInProgress = false
@@ -1181,6 +1194,9 @@ local function setAutoFish(value)
     Runtime.SawShake = false
     Runtime.SawReel = false
     Runtime.AutoFishPhase = value and "Starting" or "Idle"
+    if value and State.LinkAutoSell and not State.AutoSell then
+        setAutoSell(true)
+    end
     if not value then
         RestoreMinigameSpeed()
         return
@@ -1428,7 +1444,13 @@ local PagePadding = Instance.new("UIPadding")
 PagePadding.PaddingBottom = UDim.new(0, 8)
 PagePadding.Parent = PageHolder
 
+local ActiveSliderCleanup = nil
 local function ClearPage()
+    if type(ActiveSliderCleanup) == "function" then
+        pcall(ActiveSliderCleanup)
+        ActiveSliderCleanup = nil
+    end
+
     for _, c in ipairs(PageConnections) do
         pcall(function() c:Disconnect() end)
     end
@@ -1633,30 +1655,57 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
         BackgroundTransparency = 1,
         Text = "",
     }, bar)
+
     local sliding = false
-    local function setFromX(x)
+    local lastEmitted = value
+
+    local function setFromX(x, emit)
+        if not holder.Parent then
+            sliding = false
+            return
+        end
         local pct = math.clamp((x - bar.AbsolutePosition.X) / math.max(1, bar.AbsoluteSize.X), 0, 1)
         value = math.floor(minVal + pct * (maxVal - minVal) + 0.5)
         fill.Size = UDim2.new((value - minVal) / math.max(1, maxVal - minVal), 0, 1, 0)
         label.Text = title .. "  •  " .. tostring(value)
-        if onChanged then onChanged(value) end
+        if emit and value ~= lastEmitted and onChanged then
+            lastEmitted = value
+            onChanged(value)
+        end
     end
-    hit.InputBegan:Connect(function(input)
+
+    connectPage(hit.InputBegan, function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             sliding = true
-            setFromX(input.Position.X)
+            setFromX(input.Position.X, false)
         end
     end)
     connectPage(UserInputService.InputChanged, function(input)
         if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-            setFromX(input.Position.X)
+            setFromX(input.Position.X, false)
         end
     end)
+    local function finishSlide()
+        if not sliding then return end
+        sliding = false
+        if holder.Parent and value ~= lastEmitted and onChanged then
+            lastEmitted = value
+            onChanged(value)
+        end
+    end
     connectPage(UserInputService.InputEnded, function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            finishSlide()
+        end
+    end)
+    connectPage(holder.AncestryChanged, function(_, parent)
+        if not parent then
             sliding = false
         end
     end)
+    ActiveSliderCleanup = function()
+        sliding = false
+    end
 end
 
 local function MakeInputRow(title, placeholder, initialText, onApply)
@@ -1733,8 +1782,14 @@ local function BuildPage(index)
         MakeToggle("Auto Equip Rod", State.AutoEquipRod, setAutoEquip)
 
         Section("AUTO SELL (SILENT)")
+        MakeToggle("Link Auto Sell w/ Fish", State.LinkAutoSell, function(v) State.LinkAutoSell = v end)
         MakeToggle("Auto Sell", State.AutoSell, setAutoSell)
-        MakeSlider("Auto Sell Delay (s)", 10, 300, State.AutoSellDelay, function(val) State.AutoSellDelay = val end)
+        MakeSlider("Auto Sell Delay (s)", 10, 300, State.AutoSellDelay, function(val)
+            State.AutoSellDelay = val
+            if State.AutoSell then
+                setAutoSell(true)
+            end
+        end)
         MakeButton("Sell All Now (Silent)", function()
             InvokeRemoteSell()
             PageHint.Text = Runtime.LastSellStatus
@@ -1962,6 +2017,10 @@ local function Cleanup()
     ReleaseCastInput()
     RestoreMinigameSpeed()
     pcall(function() RunService:UnbindFromRenderStep(ReelBindName) end)
+    if type(ActiveSliderCleanup) == "function" then
+        pcall(ActiveSliderCleanup)
+        ActiveSliderCleanup = nil
+    end
     for _, c in ipairs(PageConnections) do pcall(function() c:Disconnect() end) end
     table.clear(PageConnections)
     for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
