@@ -80,9 +80,17 @@ ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.Parent = PlayerGui
 
 local Connections = {}
+local PageConnections = {}
+
 local function connect(signal, callback)
     local c = signal:Connect(callback)
     table.insert(Connections, c)
+    return c
+end
+
+local function connectPage(signal, callback)
+    local c = signal:Connect(callback)
+    table.insert(PageConnections, c)
     return c
 end
 
@@ -193,14 +201,23 @@ local function FlushWebhookQueue()
     if WebhookSending then return end
     WebhookSending = true
     task.spawn(function()
-        while IsCurrentRun() and #WebhookQueue > 0 do
-            local item = table.remove(WebhookQueue, 1)
-            if WebhookConfig.Enabled and WebhookConfig.Url ~= "" then
-                PostWebhookPayload(WebhookConfig.Url, item)
+        local ok, err = pcall(function()
+            while IsCurrentRun() and #WebhookQueue > 0 do
+                local item = table.remove(WebhookQueue, 1)
+                if WebhookConfig.Enabled and WebhookConfig.Url ~= "" then
+                    pcall(PostWebhookPayload, WebhookConfig.Url, item)
+                end
+                task.wait(1.1)
             end
-            task.wait(1.1)
-        end
+        end)
+
         WebhookSending = false
+        if not ok then
+            warn("[LARP Fisch] Webhook queue:", err)
+        end
+        if IsCurrentRun() and #WebhookQueue > 0 then
+            FlushWebhookQueue()
+        end
     end)
 end
 
@@ -1412,6 +1429,11 @@ PagePadding.PaddingBottom = UDim.new(0, 8)
 PagePadding.Parent = PageHolder
 
 local function ClearPage()
+    for _, c in ipairs(PageConnections) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(PageConnections)
+
     for _, child in ipairs(PageHolder:GetChildren()) do
         if child:IsA("GuiObject") and child ~= PageLayout and child ~= PagePadding then
             child:Destroy()
@@ -1625,12 +1647,12 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
             setFromX(input.Position.X)
         end
     end)
-    connect(UserInputService.InputChanged, function(input)
+    connectPage(UserInputService.InputChanged, function(input)
         if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
             setFromX(input.Position.X)
         end
     end)
-    connect(UserInputService.InputEnded, function(input)
+    connectPage(UserInputService.InputEnded, function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             sliding = false
         end
@@ -1724,10 +1746,20 @@ local function BuildPage(index)
             PageHint.Text = ok and "Teleported" or "Teleport failed"
         end)
         MakeInputRow("Custom CFrame (X, Y, Z)", "-13776.11, -11047.47, 304.57", "-13776.11, -11047.47, 304.57", function(text)
-            local x, y, z = text:match("([%-?%d%.]+)%s*,%s*([%-?%d%.]+)%s*,%s*([%-?%d%.]+)")
-            if x and y and z then
-                local ok = TeleportToCFrame(CFrame.new(tonumber(x), tonumber(y), tonumber(z)))
-                PageHint.Text = ok and "Teleported" or "Teleport failed"
+            local xText, yText, zText = tostring(text or ""):match("^%s*([^,]+),%s*([^,]+),%s*([^,]+)%s*$")
+            local x = xText and tonumber(xText)
+            local y = yText and tonumber(yText)
+            local z = zText and tonumber(zText)
+
+            local function isFinite(n)
+                return type(n) == "number" and n == n and math.abs(n) < math.huge
+            end
+
+            if isFinite(x) and isFinite(y) and isFinite(z) then
+                local ok, teleported = pcall(function()
+                    return TeleportToCFrame(CFrame.new(x, y, z))
+                end)
+                PageHint.Text = (ok and teleported) and "Teleported" or "Teleport failed"
             else
                 PageHint.Text = "Invalid XYZ"
             end
@@ -1799,15 +1831,34 @@ local function GetViewportScale()
     return math.clamp(fit, 0.55, 0.82)
 end
 
-Scale.Scale = GetViewportScale()
-do
+local dragging, lastInputPos = false, nil
+
+local function UpdateViewportScale()
+    Scale.Scale = GetViewportScale()
     local cam = workspace.CurrentCamera
     local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-    Main.Position = UDim2.fromOffset(vp.X * 0.5, vp.Y * 0.52)
+    if not dragging then
+        Main.Position = UDim2.fromOffset(vp.X * 0.5, vp.Y * 0.52)
+    end
 end
 
+local viewportConnection
+local function BindViewportCamera()
+    if viewportConnection then
+        viewportConnection:Disconnect()
+        viewportConnection = nil
+    end
+    local cam = workspace.CurrentCamera
+    if cam then
+        viewportConnection = connect(cam:GetPropertyChangedSignal("ViewportSize"), UpdateViewportScale)
+    end
+    UpdateViewportScale()
+end
+
+connect(workspace:GetPropertyChangedSignal("CurrentCamera"), BindViewportCamera)
+BindViewportCamera()
+
 -- Exact Delta Drag (không nhích lên sau khi nhả tay)
-local dragging, lastInputPos = false, nil
 local currentPos = Main.Position
 
 local function PointInGui(pos, gui)
@@ -1846,10 +1897,10 @@ connect(UserInputService.InputChanged, function(input)
     local cam = workspace.CurrentCamera
     if cam then
         local vp = cam.ViewportSize
-        local halfW = (Main.Size.X.Offset * s) * 0.5
-        local halfH = (Main.Size.Y.Offset * s) * 0.5
-        nextX = math.clamp(nextX, -halfW * 0.5, vp.X + halfW * 0.5)
-        nextY = math.clamp(nextY, halfH * 0.35, vp.Y - halfH * 0.35)
+        local halfW = math.min((Main.Size.X.Offset * s) * 0.5, vp.X * 0.5)
+        local halfH = math.min((Main.Size.Y.Offset * s) * 0.5, vp.Y * 0.5)
+        nextX = math.clamp(nextX, halfW, vp.X - halfW)
+        nextY = math.clamp(nextY, halfH, vp.Y - halfH)
     end
 
     currentPos = UDim2.new(currentPos.X.Scale, nextX, currentPos.Y.Scale, nextY)
@@ -1911,6 +1962,8 @@ local function Cleanup()
     ReleaseCastInput()
     RestoreMinigameSpeed()
     pcall(function() RunService:UnbindFromRenderStep(ReelBindName) end)
+    for _, c in ipairs(PageConnections) do pcall(function() c:Disconnect() end) end
+    table.clear(PageConnections)
     for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
     table.clear(Connections)
     if ScreenGui.Parent then ScreenGui:Destroy() end
