@@ -1,6 +1,6 @@
 --[[
     LARP | FISCH PORT
-    Auto Fish + Remote Auto Sell (default 60s) + Teleport + Background + Discord Webhook.
+    Auto Fish + Silent Remote Auto Sell (default 60s, auto-hide Confirm Sale) + Smooth Drag UI + Teleport + Webhook.
 ]]
 
 if not game:IsLoaded() then
@@ -450,23 +450,50 @@ local function HookCatchNotifications()
 end
 pcall(HookCatchNotifications)
 
--- ================= REMOTE AUTO SELL (KHÔNG TELEPORT) =================
+-- ================= SILENT AUTO SELL (KHÔNG TELEPORT, TỰ ẨN CONFIRM SALE) =================
+local function DismissConfirmSaleGui()
+    local hidden = false
+    for _, gui in ipairs(PlayerGui:GetChildren()) do
+        if gui:IsA("ScreenGui") and gui.Name ~= "Larp_UI" then
+            local nameLower = gui.Name:lower()
+            if nameLower:find("confirm", 1, true) or nameLower:find("sell", 1, true) then
+                if gui.Enabled then
+                    gui.Enabled = false
+                    hidden = true
+                end
+            end
+            for _, desc in ipairs(gui:GetDescendants()) do
+                if desc:IsA("TextLabel") and desc.Text:find("Confirm Sale", 1, true) then
+                    local frame = desc:FindFirstAncestorOfClass("Frame")
+                    if frame and frame.Visible then
+                        frame.Visible = false
+                        hidden = true
+                    end
+                end
+            end
+        end
+    end
+    return hidden
+end
+
 local function FindSellRemotes()
     if Runtime.CachedSellRemotes then
         return Runtime.CachedSellRemotes
     end
     local found = {}
-    local keywords = { "sellall", "sell_all", "sellinventory", "sell_inventory", "sellfish", "sell" }
+    local keywords = { "sellall", "sell_all", "sellinventory", "sell_inventory", "sellfish" }
 
     local function scanContainer(container)
         if not container then return end
         for _, obj in ipairs(container:GetDescendants()) do
             if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
                 local n = obj.Name:lower()
-                for _, kw in ipairs(keywords) do
-                    if n:find(kw, 1, true) then
-                        table.insert(found, obj)
-                        break
+                if not n:find("confirm", 1, true) and not n:find("prompt", 1, true) then
+                    for _, kw in ipairs(keywords) do
+                        if n:find(kw, 1, true) then
+                            table.insert(found, obj)
+                            break
+                        end
                     end
                 end
             end
@@ -474,11 +501,6 @@ local function FindSellRemotes()
     end
 
     scanContainer(ReplicatedStorage)
-    pcall(function()
-        local client = ReplicatedStorage:FindFirstChild("client")
-        if client then scanContainer(client) end
-    end)
-
     Runtime.CachedSellRemotes = found
     return found
 end
@@ -490,41 +512,21 @@ local function InvokeRemoteSell()
     for _, remote in ipairs(remotes) do
         local ok = pcall(function()
             if remote:IsA("RemoteFunction") then
-                remote:InvokeServer("All")
+                remote:InvokeServer()
             elseif remote:IsA("RemoteEvent") then
-                remote:FireServer("All")
+                remote:FireServer()
             end
         end)
-        if not ok then
-            pcall(function()
-                if remote:IsA("RemoteFunction") then
-                    remote:InvokeServer()
-                elseif remote:IsA("RemoteEvent") then
-                    remote:FireServer()
-                end
-            end)
+        if ok then
+            triggered = true
         end
-        triggered = true
     end
 
-    if not triggered then
-        pcall(function()
-            local npcFolder = workspace:FindFirstChild("world") and workspace.world:FindFirstChild("npcs")
-            if npcFolder then
-                for _, npc in ipairs(npcFolder:GetChildren()) do
-                    if npc.Name:lower():find("merchant", 1, true) or npc.Name:lower():find("sell", 1, true) then
-                        local prompt = npc:FindFirstChildWhichIsA("ProximityPrompt", true)
-                        if prompt then
-                            fireproximityprompt(prompt)
-                            triggered = true
-                        end
-                    end
-                end
-            end
-        end)
-    end
+    -- Ẩn bảng Confirm Sale nếu game tự bật lên
+    task.delay(0.15, function() pcall(DismissConfirmSaleGui) end)
+    task.delay(0.5, function() pcall(DismissConfirmSaleGui) end)
 
-    Runtime.LastSellStatus = triggered and ("Remote sell @ " .. os.date("%H:%M:%S")) or "No sell remote"
+    Runtime.LastSellStatus = triggered and ("Silent sell @ " .. os.date("%H:%M:%S")) or "No silent sell remote"
     return triggered
 end
 
@@ -542,6 +544,7 @@ local function setAutoSell(value)
             local delaySec = math.max(5, tonumber(State.AutoSellDelay) or 60)
             local waited = 0
             while IsCurrentRun() and State.AutoSell and State.AutoSellThread == thread and waited < delaySec do
+                pcall(DismissConfirmSaleGui)
                 task.wait(0.5)
                 waited += 0.5
             end
@@ -1247,14 +1250,13 @@ local Scale = Instance.new("UIScale")
 Scale.Scale = UserInputService.TouchEnabled and 0.82 or 1
 Scale.Parent = Main
 
-local Header = Make("TextButton", {
+local Header = Make("Frame", {
     Name = "Header",
     Size = UDim2.new(1, 0, 0, 58),
     BackgroundColor3 = Theme.Panel,
     BackgroundTransparency = 0.15,
     BorderSizePixel = 0,
-    Text = "",
-    AutoButtonColor = false,
+    Active = true,
     ZIndex = 2,
 }, Main)
 
@@ -1686,10 +1688,10 @@ local function BuildPage(index)
         MakeSlider("Cast Power", 10, 100, State.CastPower, function(val) State.CastPower = val end)
         MakeToggle("Auto Equip Rod", State.AutoEquipRod, setAutoEquip)
 
-        Section("AUTO SELL (REMOTE)")
+        Section("AUTO SELL (SILENT)")
         MakeToggle("Auto Sell", State.AutoSell, setAutoSell)
         MakeSlider("Auto Sell Delay (s)", 10, 300, State.AutoSellDelay, function(val) State.AutoSellDelay = val end)
-        MakeButton("Sell All Now (Remote)", function()
+        MakeButton("Sell All Now (Silent)", function()
             InvokeRemoteSell()
             PageHint.Text = Runtime.LastSellStatus
         end)
@@ -1764,32 +1766,51 @@ for i, page in ipairs(pages) do
     tabButtons[i] = button
 end
 
--- Drag UI
-local dragging, dragInput, dragStart, startPosition = false, nil, nil, nil
-connect(Header.InputBegan, function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+-- Drag UI (toàn cục + bỏ qua nút Close/Minimize + clamp trong màn hình)
+local dragging, dragStart, startPosition = false, nil, nil
+local function PointInGui(pos, gui)
+    if not gui or not gui.Visible then return false end
+    local p, s = gui.AbsolutePosition, gui.AbsoluteSize
+    return pos.X >= p.X and pos.X <= p.X + s.X and pos.Y >= p.Y and pos.Y <= p.Y + s.Y
+end
+
+connect(UserInputService.InputBegan, function(input, processed)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
+    end
+    if not ScreenGui.Enabled then return end
+    local pos = input.Position
+    if PointInGui(pos, Close) or PointInGui(pos, Minimize) then return end
+    if PointInGui(pos, Header) then
         dragging = true
-        dragInput = input
-        dragStart = input.Position
+        dragStart = pos
         startPosition = Main.Position
     end
 end)
+
 connect(UserInputService.InputChanged, function(input)
-    if dragging and input == dragInput and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
-        local delta = input.Position - dragStart
-        local s = Scale.Scale > 0 and Scale.Scale or 1
-        Main.Position = UDim2.new(
-            startPosition.X.Scale,
-            startPosition.X.Offset + delta.X / s,
-            startPosition.Y.Scale,
-            startPosition.Y.Offset + delta.Y / s
-        )
+    if not dragging then return end
+    if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
     end
+    local delta = input.Position - dragStart
+    local s = Scale.Scale > 0 and Scale.Scale or 1
+    local newX = startPosition.X.Offset + delta.X / s
+    local newY = startPosition.Y.Offset + delta.Y / s
+    local cam = workspace.CurrentCamera
+    if cam then
+        local vp = cam.ViewportSize
+        local w = Main.AbsoluteSize.X / s
+        local h = Main.AbsoluteSize.Y / s
+        newX = math.clamp(newX, -w * 0.6, math.max(0, vp.X / s - w * 0.4))
+        newY = math.clamp(newY, 0, math.max(0, vp.Y / s - 58))
+    end
+    Main.Position = UDim2.new(startPosition.X.Scale, newX, startPosition.Y.Scale, newY)
 end)
+
 connect(UserInputService.InputEnded, function(input)
-    if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
         dragging = false
-        dragInput = nil
     end
 end)
 
@@ -1800,6 +1821,10 @@ connect(RunService.Heartbeat, function(dt)
     statusElapsed += dt
     if statusElapsed < 0.125 then return end
     statusElapsed = 0
+
+    if State.AutoSell then
+        pcall(DismissConfirmSaleGui)
+    end
 
     local currentLevel = GetCurrentLevel()
     if currentLevel then
