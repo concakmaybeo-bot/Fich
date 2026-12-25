@@ -1,6 +1,6 @@
 --[[
     LARP | FISCH PORT
-    Gộp logic Auto Fish (Axonic Fisch) vào giao diện LARP + Teleport + Background + Discord Webhook.
+    Auto Fish + Remote Auto Sell (default 60s) + Teleport + Background + Discord Webhook.
 ]]
 
 if not game:IsLoaded() then
@@ -37,7 +37,6 @@ local function IsCurrentRun()
     return Environment.LarpFischRun == ThisRun
 end
 
--- Xóa bản UI cũ
 local old = PlayerGui:FindFirstChild("Larp_UI")
 if old then
     old:Destroy()
@@ -56,20 +55,20 @@ local Theme = {
 }
 
 local BackgroundConfig = {
-    ImageId = "", -- VD: "rbxassetid://1234567890" hoặc URL ảnh nếu executor hỗ trợ request/writefile/getcustomasset
+    ImageId = "",
     Transparency = 0.65,
     OverlayTransparency = 0.35,
 }
 
 local WebhookConfig = {
-    Url = "", -- Dán Discord Webhook URL vào đây hoặc nhập trong tab Settings
+    Url = "",
     Enabled = true,
     NotifyCatch = true,
     NotifyLevelUp = true,
 }
 
 local TeleportTargets = {
-    { name = "Preset (Abyssal Zenith)", cframe = CFrame.new(-13776.11, -11047.47, 304.57) },
+    { name = "Preset (-13776, -11047, 305)", cframe = CFrame.new(-13776.11, -11047.47, 304.57) },
 }
 
 local ScreenGui = Instance.new("ScreenGui")
@@ -125,18 +124,15 @@ local function LoadRemoteBackground(url, fileName)
     if not requester or type(writefile) ~= "function" or type(getcustomasset) ~= "function" then
         return nil
     end
-
     local ok, res = pcall(function()
         return requester({ Url = url, Method = "GET" })
     end)
     if not ok or not res or res.StatusCode ~= 200 or not res.Body then
         return nil
     end
-
     if not pcall(writefile, fileName, res.Body) then
         return nil
     end
-
     local assetOk, asset = pcall(getcustomasset, fileName)
     return assetOk and asset or nil
 end
@@ -168,10 +164,9 @@ local WebhookSending = false
 
 local function PostWebhookPayload(url, payload)
     local cleanUrl = tostring(url or ""):match("^%s*(.-)%s*$")
-    if cleanUrl == "" or not cleanUrl:match("^https://discord%.com/api/webhooks/") and not cleanUrl:match("^https://discordapp%.com/api/webhooks/") then
+    if cleanUrl == "" or (not cleanUrl:match("^https://discord%.com/api/webhooks/") and not cleanUrl:match("^https://discordapp%.com/api/webhooks/")) then
         return false, "Invalid webhook URL"
     end
-
     local body = HttpService:JSONEncode(payload)
     local requester = GetHttpRequester()
     if requester then
@@ -188,7 +183,6 @@ local function PostWebhookPayload(url, payload)
         end
         return false, tostring(res and res.StatusCode or "request failed")
     end
-
     local ok = pcall(function()
         HttpService:PostAsync(cleanUrl, body, Enum.HttpContentType.ApplicationJson)
     end)
@@ -214,7 +208,6 @@ local function QueueWebhookEmbed(title, description, colorHex, fields)
     if not WebhookConfig.Enabled then return end
     local cleanUrl = tostring(WebhookConfig.Url or ""):match("^%s*(.-)%s*$")
     if cleanUrl == "" then return end
-
     table.insert(WebhookQueue, {
         username = "LARP • Fisch",
         embeds = {
@@ -231,7 +224,6 @@ local function QueueWebhookEmbed(title, description, colorHex, fields)
     FlushWebhookQueue()
 end
 
--- Game modules (bọc pcall để không crash nếu đổi đường dẫn)
 local modulesOk, FishingRodController, ReelController, DataController, RodTargetHandler, Backpack, EquippedRodValue, RodState, RodLibrary, LegacyStats = pcall(function()
     local client = ReplicatedStorage:WaitForChild("client", 10)
     local legacyControllers = client:WaitForChild("legacyControllers", 10)
@@ -261,10 +253,13 @@ end)
 local State = {
     AutoFish = false,
     AutoFishThread = 0,
-    CatchSpeed = "Adaptive", -- "Adaptive" | "Fast"
+    CatchSpeed = "Adaptive",
     CastPower = 85,
     AutoEquipRod = false,
     AutoEquipRodThread = 0,
+    AutoSell = false,
+    AutoSellThread = 0,
+    AutoSellDelay = 60,
     AntiStuck = true,
     AntiStuckSeconds = 18,
 }
@@ -293,7 +288,9 @@ local Runtime = {
     LastLevel = nil,
     LastCatchSignature = "",
     LastCatchSentAt = 0,
-    KnownFishNames = {},
+    LastReelEndedAt = 0,
+    LastSellStatus = "Idle",
+    CachedSellRemotes = nil,
 }
 
 local function GetCurrentLevel()
@@ -301,108 +298,258 @@ local function GetCurrentLevel()
     if ls then
         for _, name in ipairs({ "Level", "Lv", "Lvl", "Rank" }) do
             local v = ls:FindFirstChild(name)
-            if v and tonumber(v.Value) then
-                return tonumber(v.Value)
-            end
+            if v and tonumber(v.Value) then return tonumber(v.Value) end
         end
     end
     if LegacyStats then
         for _, name in ipairs({ "level", "Level", "lv" }) do
             local v = LegacyStats:FindFirstChild(name)
-            if v and tonumber(v.Value) then
-                return tonumber(v.Value)
-            end
+            if v and tonumber(v.Value) then return tonumber(v.Value) end
         end
-    end
-    if modulesOk and DataController and DataController.PlayerDataReplicator then
-        local ok, lv = pcall(function()
-            local d = DataController.PlayerDataReplicator:Index({ "Stats" }) or DataController.PlayerDataReplicator:Index({})
-            return d and (d.Level or d.level)
-        end)
-        if ok and tonumber(lv) then return tonumber(lv) end
     end
     return nil
 end
 
-local function NotifyCatch(fishName, extra)
+local KNOWN_RARITIES = {
+    "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical",
+    "Exotic", "Limited", "Secret", "Divine", "Anomaly", "Relic",
+}
+
+local KNOWN_MUTATIONS = {
+    "Big", "Giant", "Tiny", "Albino", "Darkened", "Electric", "Glossy",
+    "Silver", "Golden", "Mythical", "Abyssal", "Hexed", "Mosaic", "Translucent",
+    "Frozen", "Scorched", "Nuclear", "Spectral", "Shadow", "Bathyal",
+}
+
+local function StripRichText(str)
+    local out = tostring(str or "")
+    out = out:gsub("<[^>]->", "")
+    out = out:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&"):gsub("&quot;", '"')
+    out = out:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+    return out
+end
+
+local function IsSelfSystemMessage(plain)
+    local lower = plain:lower()
+    if lower:find("has caught", 1, true) then
+        local actor = plain:match("%]%s*([^%s]+)%s+has caught") or plain:match("^([^%s]+)%s+has caught")
+        if actor then
+            local a = actor:lower()
+            local u = LocalPlayer.Name:lower()
+            local d = LocalPlayer.DisplayName:lower()
+            if a ~= u and a ~= d then
+                return false
+            end
+        end
+        return true
+    end
+    if (os.clock() - Runtime.LastReelEndedAt) <= 8.0 then
+        return true
+    end
+    return false
+end
+
+local function ParseFishInfo(rawText)
+    local plain = StripRichText(rawText)
+    if plain == "" then return nil end
+    if plain:find("<font", 1, true) and not plain:lower():find("caught", 1, true) then
+        return nil
+    end
+
+    local body = plain:match("[Cc]aught%s+(.+)$") or plain:match("[Cc]âu%s+[đd][ưươ]ợc%s+(.+)$") or plain
+    body = body:gsub("[!%.]+$", "")
+
+    local rarity = "Unknown"
+    for _, r in ipairs(KNOWN_RARITIES) do
+        if body:match("%f[%a]" .. r .. "%f[%A]") then
+            rarity = r
+            break
+        end
+    end
+
+    local kg = body:match("([%d%.]+%s*[kK][gG])") or "N/A"
+
+    local fishName = body
+    fishName = fishName:gsub("^[Aa]n?%s+", "")
+    for _, r in ipairs(KNOWN_RARITIES) do
+        fishName = fishName:gsub("%f[%a]" .. r .. "%f[%A]%s*", "")
+    end
+    fishName = fishName:gsub("[%d%.]+%s*[kK][gG]%s*", "")
+    for _, m in ipairs(KNOWN_MUTATIONS) do
+        fishName = fishName:gsub("%f[%a]" .. m .. "%f[%A]%s*", "")
+    end
+    fishName = fishName:gsub("%s+", " "):match("^%s*(.-)%s*$") or body
+    if fishName == "" then fishName = body end
+
+    return {
+        name = fishName,
+        rarity = rarity,
+        kg = kg:gsub("%s+", ""),
+    }
+end
+
+local function NotifyCatch(rawText, fromSystemMsg)
     if not WebhookConfig.NotifyCatch then return end
-    local clean = tostring(fishName or ""):match("^%s*(.-)%s*$")
-    if clean == "" then return end
+    local plain = StripRichText(rawText)
+    if plain == "" then return end
+
+    if fromSystemMsg and not IsSelfSystemMessage(plain) then
+        return
+    end
+    if not fromSystemMsg and not (os.clock() - Runtime.LastReelEndedAt <= 8.0 or plain:lower():find("caught", 1, true)) then
+        return
+    end
+
+    local info = ParseFishInfo(plain)
+    if not info then return end
 
     local now = os.clock()
-    local sig = clean .. "|" .. tostring(extra or "")
-    if sig == Runtime.LastCatchSignature and (now - Runtime.LastCatchSentAt) < 2.5 then
+    local sig = info.name .. "|" .. info.rarity .. "|" .. info.kg
+    if sig == Runtime.LastCatchSignature and (now - Runtime.LastCatchSentAt) < 3.0 then
         return
     end
     Runtime.LastCatchSignature = sig
     Runtime.LastCatchSentAt = now
 
     local fields = {
-        { name = "Fish", value = clean, inline = true },
+        { name = "Tên cá", value = info.name, inline = true },
+        { name = "Loại", value = info.rarity, inline = true },
+        { name = "KG", value = info.kg, inline = true },
     }
-    if extra and extra ~= "" then
-        table.insert(fields, { name = "Detail", value = tostring(extra), inline = true })
-    end
     local lv = GetCurrentLevel()
     if lv then
         table.insert(fields, { name = "Level", value = tostring(lv), inline = true })
     end
 
-    QueueWebhookEmbed("🎣 Fish Caught", "Caught **" .. clean .. "**", 0x4BBE7D, fields)
-end
-
-local function ExtractFishFromText(text)
-    if type(text) ~= "string" then return nil end
-    local t = text:gsub("<[^>]+>", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
-    if t == "" then return nil end
-
-    local caught = t:match("[Cc]aught%s+(.+)$") or t:match("[Cc]âu%s+[đd][ưươ]ợc%s+(.+)$")
-    if caught then
-        caught = caught:gsub("[!%.]+$", "")
-        return caught
-    end
-    return nil
+    QueueWebhookEmbed("🎣 Câu được cá", nil, 0x4BBE7D, fields)
 end
 
 local function HookCatchNotifications()
     local function watchGui(obj)
         if obj:IsA("TextLabel") or obj:IsA("TextButton") then
             connect(obj:GetPropertyChangedSignal("Text"), function()
-                local fish = ExtractFishFromText(obj.Text)
-                if fish then
-                    NotifyCatch(fish, obj.Text)
+                local t = obj.Text
+                local lower = tostring(t):lower()
+                if lower:find("caught", 1, true) or lower:find("câu được", 1, true) then
+                    NotifyCatch(t, false)
                 end
             end)
         end
     end
-
     for _, d in ipairs(PlayerGui:GetDescendants()) do
         watchGui(d)
     end
     connect(PlayerGui.DescendantAdded, watchGui)
 
-    if modulesOk and DataController and DataController.InventoryReplicator then
+    local textChat = game:GetService("TextChatService")
+    connect(textChat.MessageReceived, function(msg)
+        if msg and msg.Text then
+            NotifyCatch(msg.Text, true)
+        end
+    end)
+end
+pcall(HookCatchNotifications)
+
+-- ================= REMOTE AUTO SELL (KHÔNG TELEPORT) =================
+local function FindSellRemotes()
+    if Runtime.CachedSellRemotes then
+        return Runtime.CachedSellRemotes
+    end
+    local found = {}
+    local keywords = { "sellall", "sell_all", "sellinventory", "sell_inventory", "sellfish", "sell" }
+
+    local function scanContainer(container)
+        if not container then return end
+        for _, obj in ipairs(container:GetDescendants()) do
+            if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+                local n = obj.Name:lower()
+                for _, kw in ipairs(keywords) do
+                    if n:find(kw, 1, true) then
+                        table.insert(found, obj)
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    scanContainer(ReplicatedStorage)
+    pcall(function()
+        local client = ReplicatedStorage:FindFirstChild("client")
+        if client then scanContainer(client) end
+    end)
+
+    Runtime.CachedSellRemotes = found
+    return found
+end
+
+local function InvokeRemoteSell()
+    local remotes = FindSellRemotes()
+    local triggered = false
+
+    for _, remote in ipairs(remotes) do
+        local ok = pcall(function()
+            if remote:IsA("RemoteFunction") then
+                remote:InvokeServer("All")
+            elseif remote:IsA("RemoteEvent") then
+                remote:FireServer("All")
+            end
+        end)
+        if not ok then
+            pcall(function()
+                if remote:IsA("RemoteFunction") then
+                    remote:InvokeServer()
+                elseif remote:IsA("RemoteEvent") then
+                    remote:FireServer()
+                end
+            end)
+        end
+        triggered = true
+    end
+
+    if not triggered then
         pcall(function()
-            local inv = DataController.PlayerDataReplicator:Index({ "Inventory" }) or DataController.PlayerDataReplicator:Index({ "Fish" })
-            if type(inv) == "table" then
-                for k in pairs(inv) do
-                    Runtime.KnownFishNames[tostring(k)] = true
+            local npcFolder = workspace:FindFirstChild("world") and workspace.world:FindFirstChild("npcs")
+            if npcFolder then
+                for _, npc in ipairs(npcFolder:GetChildren()) do
+                    if npc.Name:lower():find("merchant", 1, true) or npc.Name:lower():find("sell", 1, true) then
+                        local prompt = npc:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        if prompt then
+                            fireproximityprompt(prompt)
+                            triggered = true
+                        end
+                    end
                 end
             end
         end)
     end
 
-    local textChat = game:GetService("TextChatService")
-    connect(textChat.MessageReceived, function(msg)
-        if not msg or not msg.Text then return end
-        local fish = ExtractFishFromText(msg.Text)
-        if fish then
-            NotifyCatch(fish, msg.Text)
+    Runtime.LastSellStatus = triggered and ("Remote sell @ " .. os.date("%H:%M:%S")) or "No sell remote"
+    return triggered
+end
+
+local function setAutoSell(value)
+    State.AutoSell = value
+    State.AutoSellThread += 1
+    local thread = State.AutoSellThread
+    if not value then
+        Runtime.LastSellStatus = "Idle"
+        return
+    end
+    Runtime.LastSellStatus = "Waiting " .. tostring(State.AutoSellDelay) .. "s"
+    task.spawn(function()
+        while IsCurrentRun() and State.AutoSell and State.AutoSellThread == thread do
+            local delaySec = math.max(5, tonumber(State.AutoSellDelay) or 60)
+            local waited = 0
+            while IsCurrentRun() and State.AutoSell and State.AutoSellThread == thread and waited < delaySec do
+                task.wait(0.5)
+                waited += 0.5
+            end
+            if not (IsCurrentRun() and State.AutoSell and State.AutoSellThread == thread) then break end
+            pcall(InvokeRemoteSell)
         end
     end)
 end
-
-pcall(HookCatchNotifications)
 
 local function RestoreMinigameSpeed()
     pcall(function()
@@ -414,9 +561,7 @@ local ReelBindName = "LarpFischReel_" .. tostring(math.random(100000, 999999))
 
 local function GetOwnedRods()
     local Options = {}
-    if not modulesOk or not DataController or not RodLibrary then
-        return { "No Rods" }
-    end
+    if not modulesOk or not DataController or not RodLibrary then return { "No Rods" } end
     local ok = pcall(function()
         DataController.PlayerDataReplicator:WaitForLoaded()
         local Rods = DataController.PlayerDataReplicator:Index({ "Rods" }) or {}
@@ -426,9 +571,7 @@ local function GetOwnedRods()
             end
         end
     end)
-    if not ok or #Options == 0 then
-        return { "No Rods" }
-    end
+    if not ok or #Options == 0 then return { "No Rods" } end
     table.sort(Options)
     return Options
 end
@@ -483,9 +626,7 @@ end
 
 local Equipping = false
 local function EquipRod(Name)
-    if not modulesOk or not Name or Name == "No Rods" or type(RodLibrary[Name]) ~= "table" then
-        return false
-    end
+    if not modulesOk or not Name or Name == "No Rods" or type(RodLibrary[Name]) ~= "table" then return false end
     if IsRodEquipped(Name) then return true end
     if Equipping then return false end
     Equipping = true
@@ -515,13 +656,9 @@ end
 
 local function GetTargetRod()
     local tool = GetEquippedTool()
-    if tool and RodLibrary and type(RodLibrary[tool.Name]) == "table" then
-        return tool.Name
-    end
+    if tool and RodLibrary and type(RodLibrary[tool.Name]) == "table" then return tool.Name end
     local target = EquippedRodValue and EquippedRodValue.Value
-    if target and target ~= "" and target ~= "None" and RodLibrary and type(RodLibrary[target]) == "table" then
-        return target
-    end
+    if target and target ~= "" and target ~= "None" and RodLibrary and type(RodLibrary[target]) == "table" then return target end
     return FindBestOwnedRod()
 end
 
@@ -550,13 +687,7 @@ local function HandleReelAssist()
             Runtime.LastFastFinish = Marker
             local thread = State.AutoFishThread
             task.delay(0.30, function()
-                if IsCurrentRun()
-                    and State.AutoFish
-                    and State.AutoFishThread == thread
-                    and State.CatchSpeed == "Fast"
-                    and ReelController.ActiveReel == Reel
-                    and Reel.active
-                then
+                if IsCurrentRun() and State.AutoFish and State.AutoFishThread == thread and State.CatchSpeed == "Fast" and ReelController.ActiveReel == Reel and Reel.active then
                     pcall(Reel.EndMinigame, Reel, true)
                 end
             end)
@@ -605,9 +736,7 @@ local function FindShakeButton()
     local Safezone = Gui:FindFirstChild("safezone")
     if not Safezone then return nil end
     for _, Object in ipairs(Safezone:GetChildren()) do
-        if Object:IsA("GuiButton") and IsGuiVisible(Object) then
-            return Object
-        end
+        if Object:IsA("GuiButton") and IsGuiVisible(Object) then return Object end
     end
     return nil
 end
@@ -623,12 +752,10 @@ local function GetSafeWorldClickPosition()
     local points = { { .82, .78 }, { .82, .60 }, { .70, .72 }, { .48, .78 }, { .85, .36 }, { .68, .28 }, { .92, .48 } }
     local offset = Runtime.CastPointOffset or 0
     local fallbackX, fallbackY
-
     for i = 1, #points do
         local point = points[(i + offset - 1) % #points + 1]
         local X, Y = math.floor(Size.X * point[1]), math.floor(Size.Y * point[2])
         local blocked = false
-
         if ScreenGui.Enabled then
             for _, frame in ipairs(ScreenGui:GetChildren()) do
                 if frame:IsA("Frame") and frame.Visible then
@@ -639,11 +766,7 @@ local function GetSafeWorldClickPosition()
                 end
             end
         end
-
-        if not blocked and not fallbackX then
-            fallbackX, fallbackY = X, Y
-        end
-
+        if not blocked and not fallbackX then fallbackX, fallbackY = X, Y end
         if not blocked then
             local ok, objects = pcall(PlayerGui.GetGuiObjectsAtPosition, PlayerGui, X, Y)
             if ok then
@@ -655,10 +778,7 @@ local function GetSafeWorldClickPosition()
                 end
             end
         end
-
-        if not blocked then
-            return X, Y
-        end
+        if not blocked then return X, Y end
     end
     return fallbackX, fallbackY
 end
@@ -678,11 +798,7 @@ local function SendLocalMouse(X, Y, IsDown)
         local cf = Camera and Camera.CFrame or CFrame.new()
         local ok = pcall(function()
             VirtualUser:CaptureController()
-            if IsDown then
-                VirtualUser:Button1Down(Vector2.new(X, Y), cf)
-            else
-                VirtualUser:Button1Up(Vector2.new(X, Y), cf)
-            end
+            if IsDown then VirtualUser:Button1Down(Vector2.new(X, Y), cf) else VirtualUser:Button1Up(Vector2.new(X, Y), cf) end
         end)
         if ok then return true end
     end
@@ -695,21 +811,11 @@ local function ReleaseCastInput()
     local x, y = Runtime.CastX, Runtime.CastY
     Runtime.CastInputHeld = false
     Runtime.CastInputMethod, Runtime.CastTool = nil, nil
-
     local ok = false
-    if method == "Tool" and tool then
-        ok = pcall(tool.Deactivate, tool)
-    elseif method == "VirtualInputManager" and VirtualInputManager then
-        ok = pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0) end)
-    elseif method == "VirtualUser" and VirtualUser then
-        ok = pcall(function()
-            local cam = workspace.CurrentCamera
-            VirtualUser:Button1Up(Vector2.new(x, y), cam and cam.CFrame or CFrame.new())
-        end)
-    end
-    if not ok and method ~= "Tool" and x and y then
-        ok = SendLocalMouse(x, y, false)
-    end
+    if method == "Tool" and tool then ok = pcall(tool.Deactivate, tool)
+    elseif method == "VirtualInputManager" and VirtualInputManager then ok = pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0) end)
+    elseif method == "VirtualUser" and VirtualUser then ok = pcall(function() local cam = workspace.CurrentCamera VirtualUser:Button1Up(Vector2.new(x, y), cam and cam.CFrame or CFrame.new()) end) end
+    if not ok and method ~= "Tool" and x and y then ok = SendLocalMouse(x, y, false) end
     return ok
 end
 
@@ -721,20 +827,10 @@ local function BeginCastInput(method, tool, x, y, thread)
         RunService.Heartbeat:Wait()
     end
     if not IsCurrentRun() or not State.AutoFish or State.AutoFishThread ~= thread then return false end
-
     local ok = false
-    if method == "VirtualInputManager" then
-        ok = pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0) end)
-    elseif method == "VirtualUser" and VirtualUser then
-        ok = pcall(function()
-            local cam = workspace.CurrentCamera
-            VirtualUser:CaptureController()
-            VirtualUser:Button1Down(Vector2.new(x, y), cam and cam.CFrame or CFrame.new())
-        end)
-    elseif method == "Tool" and tool and tool.Parent == LocalPlayer.Character then
-        ok = pcall(tool.Activate, tool)
-    end
-
+    if method == "VirtualInputManager" then ok = pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0) end)
+    elseif method == "VirtualUser" and VirtualUser then ok = pcall(function() local cam = workspace.CurrentCamera VirtualUser:CaptureController() VirtualUser:Button1Down(Vector2.new(x, y), cam and cam.CFrame or CFrame.new()) end)
+    elseif method == "Tool" and tool and tool.Parent == LocalPlayer.Character then ok = pcall(tool.Activate, tool) end
     if ok then
         Runtime.CastInputHeld = true
         Runtime.CastInputMethod = method
@@ -748,7 +844,6 @@ local function ClickShakeButton()
     if not GetShakeGui() then return false end
     local Now = os.clock()
     if Now - Runtime.LastShakeClickAt < 0.28 then return true end
-
     local ok = false
     if VirtualInputManager then
         ok = pcall(function()
@@ -782,8 +877,7 @@ local function CaptureTallGuiObjects()
     for _, Object in ipairs(PlayerGui:GetDescendants()) do
         if Object:IsA("GuiObject") then
             local Size = Object.AbsoluteSize
-            if Size.Y >= 70 and Size.Y <= 420 and Size.X >= 3 and Size.X <= 70
-                and Size.Y >= Size.X * 3.0 and not IsOwnGui(Object) and IsGuiVisible(Object) then
+            if Size.Y >= 70 and Size.Y <= 420 and Size.X >= 3 and Size.X <= 70 and Size.Y >= Size.X * 3.0 and not IsOwnGui(Object) and IsGuiVisible(Object) then
                 Result[Object] = true
             end
         end
@@ -813,9 +907,7 @@ local function FindCastMeter(Baseline, Timeout, Running)
         for _, Object in ipairs(PlayerGui:GetDescendants()) do
             if Object:IsA("GuiObject") then
                 local Score = ScoreCastMeter(Object, Baseline)
-                if Score > BestScore then
-                    Best, BestScore = Object, Score
-                end
+                if Score > BestScore then Best, BestScore = Object, Score end
             end
         end
         if Best and BestScore >= 10 then return Best end
@@ -833,13 +925,9 @@ local function GetCastMeterRatio(Meter, Previous)
             local Size = Object.AbsoluteSize
             if Size.Y >= 2 and Size.Y <= H * 1.05 and Size.X >= math.max(2, Meter.AbsoluteSize.X * 0.22) then
                 local Ratio = math.clamp(Size.Y / H, 0, 1)
-                if Previous and Previous[Object] and Previous[Object] < 0.995 and Previous[Object] >= 0.70 and Ratio >= 0.995 then
-                    FullRatio = true
-                end
+                if Previous and Previous[Object] and Previous[Object] < 0.995 and Previous[Object] >= 0.70 and Ratio >= 0.995 then FullRatio = true end
                 if Previous then Previous[Object] = Ratio end
-                if Ratio < 0.995 and (not BestRatio or Ratio > BestRatio) then
-                    BestRatio = Ratio
-                end
+                if Ratio < 0.995 and (not BestRatio or Ratio > BestRatio) then BestRatio = Ratio end
             end
         end
     end
@@ -848,9 +936,7 @@ local function GetCastMeterRatio(Meter, Previous)
 end
 
 local function HoldUntilCastPower(TargetPower, Baseline, Thread)
-    local function Running()
-        return IsCurrentRun() and State.AutoFish and State.AutoFishThread == Thread and Runtime.CastInputHeld
-    end
+    local function Running() return IsCurrentRun() and State.AutoFish and State.AutoFishThread == Thread and Runtime.CastInputHeld end
     local Target = math.clamp((tonumber(TargetPower) or 85) / 100, 0.10, 1.00)
     local Meter = FindCastMeter(Baseline, 0.50, Running)
     if Meter then
@@ -866,9 +952,7 @@ local function HoldUntilCastPower(TargetPower, Baseline, Thread)
         end
     end
     local FallbackDeadline = os.clock() + 0.10 + 0.78 * Target
-    while Running() and os.clock() < FallbackDeadline do
-        task.wait(0.025)
-    end
+    while Running() and os.clock() < FallbackDeadline do task.wait(0.025) end
     Runtime.LastCastMethod = "timed fallback"
     return Running()
 end
@@ -877,9 +961,7 @@ local function GetLiveRodState()
     local Tool = GetEquippedTool()
     local Values = Tool and Tool:FindFirstChild("values")
     local StateValue = Values and Values:FindFirstChild("state")
-    if StateValue and tonumber(StateValue.Value) then
-        return tonumber(StateValue.Value)
-    end
+    if StateValue and tonumber(StateValue.Value) then return tonumber(StateValue.Value) end
     local Rod = modulesOk and FishingRodController and FishingRodController:GetRod()
     return Rod and tonumber(Rod.State) or nil
 end
@@ -903,55 +985,44 @@ local function PerformLocalInputCast()
         Runtime.AutoFishPhase = "Typing..."
         return false
     end
-
     local Power = GetCastPower()
     local Thread = State.AutoFishThread
-    local function running()
-        return IsCurrentRun() and State.AutoFish and State.AutoFishThread == Thread
-    end
-
+    local function running() return IsCurrentRun() and State.AutoFish and State.AutoFishThread == Thread end
     local initialState = GetLiveRodState()
     if initialState and RodState and (initialState == RodState.Searching or initialState == RodState.Luring) then
         Runtime.CastStartedAt = os.clock()
         Runtime.AutoFishPhase = "Waiting for SHAKE"
         return true
     end
-
     local methods = {}
     if VirtualInputManager then table.insert(methods, "VirtualInputManager") end
     table.insert(methods, "Tool")
     if VirtualUser then table.insert(methods, "VirtualUser") end
-
     local index = (Runtime.CastAttempt or 0) % #methods + 1
     local method = methods[index]
     local X, Y = GetSafeWorldClickPosition()
     if method ~= "Tool" and not X then method = "Tool" end
-
     local MeterBaseline = CaptureTallGuiObjects()
     Runtime.AutoFishPhase = "Charging " .. tostring(Power) .. "%"
     Runtime.ShakeClicks = 0
     Runtime.LastShakeClickAt = 0
     Runtime.SawShake = false
     Runtime.SawReel = false
-
     if not BeginCastInput(method, Tool, X, Y, Thread) then
         Runtime.CastAttempt = index
         Runtime.CooldownUntil = os.clock() + 0.25
         return false
     end
-
     HoldUntilCastPower(Power, MeterBaseline, Thread)
     if not running() then return false end
     local released = ReleaseCastInput()
     Runtime.AutoFishPhase = "Checking throw"
-
     local deadline = os.clock() + 1.25
     repeat
         if not running() then return false end
         local live = GetLiveRodState()
         local reel = modulesOk and ReelController and ReelController.ActiveReel
-        if GetShakeGui() or (reel and reel.active ~= false)
-            or (live and RodState and live ~= RodState.Equipped and live ~= RodState.Casting) then
+        if GetShakeGui() or (reel and reel.active ~= false) or (live and RodState and live ~= RodState.Equipped and live ~= RodState.Casting) then
             Runtime.LastCast = os.clock()
             Runtime.CastStartedAt = Runtime.LastCast
             Runtime.AutoFishPhase = "Waiting for SHAKE"
@@ -959,7 +1030,6 @@ local function PerformLocalInputCast()
         end
         task.wait(0.05)
     until os.clock() >= deadline
-
     if released then
         Runtime.CastStartedAt = os.clock()
         Runtime.AutoFishPhase = "Waiting for SHAKE"
@@ -1003,7 +1073,6 @@ local function AutoFishStep()
         EnsureRod()
         return
     end
-
     local Reel = modulesOk and ReelController and ReelController.ActiveReel
     if Reel and Reel.active ~= false then
         ReleaseCastInput()
@@ -1012,17 +1081,16 @@ local function AutoFishStep()
         HandleReelAssist()
         return
     end
-
     if Runtime.SawReel then
         Runtime.SawReel = false
         Runtime.SawShake = false
         Runtime.CastStartedAt = 0
         Runtime.LastCatchAt = Now
+        Runtime.LastReelEndedAt = Now
         Runtime.CooldownUntil = Now + 0.85
         Runtime.AutoFishPhase = "Catch finished"
         return
     end
-
     if GetShakeGui() then
         ReleaseCastInput()
         Runtime.SawShake = true
@@ -1030,17 +1098,14 @@ local function AutoFishStep()
         ClickShakeButton()
         return
     end
-
     if Runtime.SawShake and (Now - Runtime.LastShakeVisibleAt < 3.5) then
         Runtime.AutoFishPhase = "Waiting for reel"
         return
     end
-
     if Now < Runtime.CooldownUntil then
         Runtime.AutoFishPhase = "Cooldown"
         return
     end
-
     if Runtime.CastStartedAt > 0 then
         local Elapsed = Now - Runtime.CastStartedAt
         local LiveState = GetLiveRodState()
@@ -1060,7 +1125,6 @@ local function AutoFishStep()
         Runtime.AutoFishPhase = Runtime.SawShake and "Waiting for reel" or "Waiting for SHAKE"
         return
     end
-
     PerformLocalInputCast()
 end
 
@@ -1112,28 +1176,19 @@ local function TeleportToCFrame(cf)
     local char = LocalPlayer.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     if not root or typeof(cf) ~= "CFrame" then return false end
-
     local wasAutoFish = State.AutoFish
     if wasAutoFish then
         setAutoFish(false)
         task.wait(0.05)
     end
-
     local ok = pcall(function()
-        if char.PrimaryPart then
-            char:PivotTo(cf)
-        else
-            root.CFrame = cf
-        end
+        if char.PrimaryPart then char:PivotTo(cf) else root.CFrame = cf end
         root.AssemblyLinearVelocity = Vector3.zero
         root.AssemblyAngularVelocity = Vector3.zero
     end)
-
     if wasAutoFish then
         task.delay(0.35, function()
-            if IsCurrentRun() and not State.AutoFish then
-                setAutoFish(true)
-            end
+            if IsCurrentRun() and not State.AutoFish then setAutoFish(true) end
         end)
     end
     return ok
@@ -1147,6 +1202,7 @@ local Main = Make("Frame", {
     BackgroundColor3 = Theme.Background,
     BorderSizePixel = 0,
     ClipsDescendants = true,
+    Active = true,
 }, ScreenGui)
 Corner(Main, 14)
 Stroke(Main, Theme.Stroke, 1)
@@ -1177,13 +1233,8 @@ local BgOverlay = Make("Frame", {
 local function ApplyBackground(rawId, imgTransparency, overlayTransparency)
     local asset = NormalizeAssetId(rawId)
     BackgroundConfig.ImageId = asset
-    if type(imgTransparency) == "number" then
-        BackgroundConfig.Transparency = math.clamp(imgTransparency, 0, 1)
-    end
-    if type(overlayTransparency) == "number" then
-        BackgroundConfig.OverlayTransparency = math.clamp(overlayTransparency, 0, 1)
-    end
-
+    if type(imgTransparency) == "number" then BackgroundConfig.Transparency = math.clamp(imgTransparency, 0, 1) end
+    if type(overlayTransparency) == "number" then BackgroundConfig.OverlayTransparency = math.clamp(overlayTransparency, 0, 1) end
     local hasImg = asset ~= ""
     BgImage.Image = asset
     BgImage.ImageTransparency = BackgroundConfig.Transparency
@@ -1196,12 +1247,14 @@ local Scale = Instance.new("UIScale")
 Scale.Scale = UserInputService.TouchEnabled and 0.82 or 1
 Scale.Parent = Main
 
-local Header = Make("Frame", {
+local Header = Make("TextButton", {
     Name = "Header",
     Size = UDim2.new(1, 0, 0, 58),
     BackgroundColor3 = Theme.Panel,
     BackgroundTransparency = 0.15,
     BorderSizePixel = 0,
+    Text = "",
+    AutoButtonColor = false,
     ZIndex = 2,
 }, Main)
 
@@ -1239,7 +1292,7 @@ local Close = Make("TextButton", {
     TextColor3 = Theme.Text,
     TextSize = 22,
     Font = Enum.Font.Gotham,
-    ZIndex = 3,
+    ZIndex = 4,
 }, Header)
 Corner(Close, 8)
 
@@ -1253,7 +1306,7 @@ local Minimize = Make("TextButton", {
     TextColor3 = Theme.Text,
     TextSize = 18,
     Font = Enum.Font.Gotham,
-    ZIndex = 3,
+    ZIndex = 4,
 }, Header)
 Corner(Minimize, 8)
 
@@ -1363,7 +1416,6 @@ local function InfoCard(title, description)
     }, PageHolder)
     Corner(card, 9)
     Stroke(card, Theme.Stroke, 1)
-
     Make("TextLabel", {
         BackgroundTransparency = 1,
         Position = UDim2.fromOffset(12, 8),
@@ -1374,7 +1426,6 @@ local function InfoCard(title, description)
         TextSize = 12,
         TextXAlignment = Enum.TextXAlignment.Left,
     }, card)
-
     local desc = Make("TextLabel", {
         BackgroundTransparency = 1,
         Position = UDim2.fromOffset(12, 28),
@@ -1401,9 +1452,7 @@ local function MakeButton(title, onClick)
     }, PageHolder)
     Corner(row, 9)
     Stroke(row, Theme.Stroke, 1)
-    row.Activated:Connect(function()
-        if onClick then onClick() end
-    end)
+    row.Activated:Connect(function() if onClick then onClick() end end)
 end
 
 local function MakeToggle(title, initial, onChanged)
@@ -1415,7 +1464,6 @@ local function MakeToggle(title, initial, onChanged)
     }, PageHolder)
     Corner(row, 9)
     Stroke(row, Theme.Stroke, 1)
-
     Make("TextLabel", {
         BackgroundTransparency = 1,
         Position = UDim2.fromOffset(12, 0),
@@ -1426,7 +1474,6 @@ local function MakeToggle(title, initial, onChanged)
         TextSize = 11,
         TextXAlignment = Enum.TextXAlignment.Left,
     }, row)
-
     local state = initial == true
     local toggle = Make("TextButton", {
         Size = UDim2.fromOffset(43, 23),
@@ -1437,7 +1484,6 @@ local function MakeToggle(title, initial, onChanged)
         AutoButtonColor = false,
     }, row)
     Corner(toggle, 20)
-
     local knob = Make("Frame", {
         Size = UDim2.fromOffset(17, 17),
         Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3),
@@ -1445,15 +1491,10 @@ local function MakeToggle(title, initial, onChanged)
         BorderSizePixel = 0,
     }, toggle)
     Corner(knob, 20)
-
     toggle.Activated:Connect(function()
         state = not state
-        TweenService:Create(toggle, TweenInfo.new(0.15), {
-            BackgroundColor3 = state and Theme.Accent or Theme.Panel2
-        }):Play()
-        TweenService:Create(knob, TweenInfo.new(0.15), {
-            Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3)
-        }):Play()
+        TweenService:Create(toggle, TweenInfo.new(0.15), { BackgroundColor3 = state and Theme.Accent or Theme.Panel2 }):Play()
+        TweenService:Create(knob, TweenInfo.new(0.15), { Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3) }):Play()
         if onChanged then onChanged(state) end
     end)
 end
@@ -1469,7 +1510,6 @@ local function MakeDropdown(title, options, currentValue, onSelect)
     }, PageHolder)
     Corner(holder, 9)
     Stroke(holder, Theme.Stroke, 1)
-
     local top = Make("TextButton", {
         Size = UDim2.new(1, 0, 0, 45),
         BackgroundTransparency = 1,
@@ -1482,12 +1522,10 @@ local function MakeDropdown(title, options, currentValue, onSelect)
     local pad = Instance.new("UIPadding")
     pad.PaddingLeft = UDim.new(0, 12)
     pad.Parent = top
-
     top.Activated:Connect(function()
         opened = not opened
         holder.Size = opened and UDim2.new(1, -4, 0, 45 + #options * 31) or UDim2.new(1, -4, 0, 45)
     end)
-
     for i, option in ipairs(options) do
         local item = Make("TextButton", {
             Position = UDim2.fromOffset(0, 45 + (i - 1) * 31),
@@ -1519,7 +1557,6 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
     }, PageHolder)
     Corner(holder, 9)
     Stroke(holder, Theme.Stroke, 1)
-
     local label = Make("TextLabel", {
         BackgroundTransparency = 1,
         Position = UDim2.fromOffset(12, 7),
@@ -1530,7 +1567,6 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
         TextSize = 11,
         TextXAlignment = Enum.TextXAlignment.Left,
     }, holder)
-
     local bar = Make("Frame", {
         Position = UDim2.fromOffset(12, 37),
         Size = UDim2.new(1, -24, 0, 6),
@@ -1538,7 +1574,6 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
         BorderSizePixel = 0,
     }, holder)
     Corner(bar, 10)
-
     local pct0 = (value - minVal) / math.max(1, maxVal - minVal)
     local fill = Make("Frame", {
         Size = UDim2.new(pct0, 0, 1, 0),
@@ -1546,14 +1581,12 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
         BorderSizePixel = 0,
     }, bar)
     Corner(fill, 10)
-
     local hit = Make("TextButton", {
         Size = UDim2.new(1, 0, 0, 24),
         Position = UDim2.fromOffset(0, -9),
         BackgroundTransparency = 1,
         Text = "",
     }, bar)
-
     local sliding = false
     local function setFromX(x)
         local pct = math.clamp((x - bar.AbsolutePosition.X) / math.max(1, bar.AbsoluteSize.X), 0, 1)
@@ -1562,7 +1595,6 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
         label.Text = title .. "  •  " .. tostring(value)
         if onChanged then onChanged(value) end
     end
-
     hit.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             sliding = true
@@ -1570,7 +1602,7 @@ local function MakeSlider(title, minVal, maxVal, initial, onChanged)
         end
     end)
     connect(UserInputService.InputChanged, function(input)
-        if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
+        if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
             setFromX(input.Position.X)
         end
     end)
@@ -1590,7 +1622,6 @@ local function MakeInputRow(title, placeholder, initialText, onApply)
     }, PageHolder)
     Corner(row, 9)
     Stroke(row, Theme.Stroke, 1)
-
     Make("TextLabel", {
         BackgroundTransparency = 1,
         Position = UDim2.fromOffset(12, 7),
@@ -1601,7 +1632,6 @@ local function MakeInputRow(title, placeholder, initialText, onApply)
         TextSize = 11,
         TextXAlignment = Enum.TextXAlignment.Left,
     }, row)
-
     local box = Make("TextBox", {
         Position = UDim2.fromOffset(12, 32),
         Size = UDim2.new(1, -104, 0, 32),
@@ -1621,7 +1651,6 @@ local function MakeInputRow(title, placeholder, initialText, onApply)
     bpad.PaddingLeft = UDim.new(0, 8)
     bpad.PaddingRight = UDim.new(0, 8)
     bpad.Parent = box
-
     local apply = Make("TextButton", {
         Position = UDim2.new(1, -84, 0, 32),
         Size = UDim2.fromOffset(72, 32),
@@ -1633,10 +1662,7 @@ local function MakeInputRow(title, placeholder, initialText, onApply)
         TextSize = 10,
     }, row)
     Corner(apply, 7)
-
-    apply.Activated:Connect(function()
-        if onApply then onApply(box.Text) end
-    end)
+    apply.Activated:Connect(function() if onApply then onApply(box.Text) end end)
 end
 
 local pages = {
@@ -1656,73 +1682,46 @@ local function BuildPage(index)
         Section("AUTO FISHING")
         _, statusDescLabel = InfoCard("Live Status", "Ready")
         MakeToggle("Auto Fish", State.AutoFish, setAutoFish)
-        MakeDropdown("Catch Speed", { "Adaptive", "Fast" }, State.CatchSpeed, function(opt)
-            State.CatchSpeed = opt
-        end)
-        MakeSlider("Cast Power", 10, 100, State.CastPower, function(val)
-            State.CastPower = val
-        end)
+        MakeDropdown("Catch Speed", { "Adaptive", "Fast" }, State.CatchSpeed, function(opt) State.CatchSpeed = opt end)
+        MakeSlider("Cast Power", 10, 100, State.CastPower, function(val) State.CastPower = val end)
         MakeToggle("Auto Equip Rod", State.AutoEquipRod, setAutoEquip)
+
+        Section("AUTO SELL (REMOTE)")
+        MakeToggle("Auto Sell", State.AutoSell, setAutoSell)
+        MakeSlider("Auto Sell Delay (s)", 10, 300, State.AutoSellDelay, function(val) State.AutoSellDelay = val end)
+        MakeButton("Sell All Now (Remote)", function()
+            InvokeRemoteSell()
+            PageHint.Text = Runtime.LastSellStatus
+        end)
     elseif index == 2 then
         Section("TELEPORT")
         MakeButton("Teleport to -13776.11, -11047.47, 304.57", function()
             local ok = TeleportToCFrame(TeleportTargets[1].cframe)
             PageHint.Text = ok and "Teleported" or "Teleport failed"
         end)
-        MakeInputRow(
-            "Custom CFrame (X, Y, Z)",
-            "-13776.11, -11047.47, 304.57",
-            "-13776.11, -11047.47, 304.57",
-            function(text)
-                local x, y, z = text:match("([%-?%d%.]+)%s*,%s*([%-?%d%.]+)%s*,%s*([%-?%d%.]+)")
-                if x and y and z then
-                    local ok = TeleportToCFrame(CFrame.new(tonumber(x), tonumber(y), tonumber(z)))
-                    PageHint.Text = ok and "Teleported" or "Teleport failed"
-                else
-                    PageHint.Text = "Invalid XYZ"
-                end
+        MakeInputRow("Custom CFrame (X, Y, Z)", "-13776.11, -11047.47, 304.57", "-13776.11, -11047.47, 304.57", function(text)
+            local x, y, z = text:match("([%-?%d%.]+)%s*,%s*([%-?%d%.]+)%s*,%s*([%-?%d%.]+)")
+            if x and y and z then
+                local ok = TeleportToCFrame(CFrame.new(tonumber(x), tonumber(y), tonumber(z)))
+                PageHint.Text = ok and "Teleported" or "Teleport failed"
+            else
+                PageHint.Text = "Invalid XYZ"
             end
-        )
+        end)
     else
         Section("DISCORD WEBHOOK")
-        MakeInputRow(
-            "Webhook URL",
-            "https://discord.com/api/webhooks/...",
-            WebhookConfig.Url,
-            function(text)
-                WebhookConfig.Url = tostring(text or ""):match("^%s*(.-)%s*$") or ""
-                PageHint.Text = WebhookConfig.Url ~= "" and "Webhook saved" or "Webhook cleared"
-            end
-        )
+        MakeInputRow("Webhook URL", "https://discord.com/api/webhooks/...", WebhookConfig.Url, function(text)
+            WebhookConfig.Url = tostring(text or ""):match("^%s*(.-)%s*$") or ""
+            PageHint.Text = WebhookConfig.Url ~= "" and "Webhook saved" or "Webhook cleared"
+        end)
         MakeToggle("Webhook Enabled", WebhookConfig.Enabled, function(v) WebhookConfig.Enabled = v end)
         MakeToggle("Notify Fish Caught", WebhookConfig.NotifyCatch, function(v) WebhookConfig.NotifyCatch = v end)
         MakeToggle("Notify Level Up", WebhookConfig.NotifyLevelUp, function(v) WebhookConfig.NotifyLevelUp = v end)
-        MakeButton("Test Webhook", function()
-            local lv = GetCurrentLevel()
-            QueueWebhookEmbed(
-                "LARP Webhook Test",
-                "Webhook connected.",
-                0x694BDC,
-                lv and { { name = "Level", value = tostring(lv), inline = true } } or {}
-            )
-            PageHint.Text = "Webhook queued"
-        end)
 
         Section("BACKGROUND IMAGE")
-        MakeInputRow(
-            "Asset ID / URL",
-            "rbxassetid://... hoặc URL (nếu executor hỗ trợ)",
-            BackgroundConfig.ImageId,
-            function(text)
-                ApplyBackground(text, nil, nil)
-            end
-        )
-        MakeSlider("Image Transparency (%)", 0, 100, math.floor(BackgroundConfig.Transparency * 100 + 0.5), function(v)
-            ApplyBackground(BackgroundConfig.ImageId, v / 100, nil)
-        end)
-        MakeSlider("Dark Overlay (%)", 0, 100, math.floor(BackgroundConfig.OverlayTransparency * 100 + 0.5), function(v)
-            ApplyBackground(BackgroundConfig.ImageId, nil, v / 100)
-        end)
+        MakeInputRow("Asset ID / URL", "rbxassetid://... hoặc URL", BackgroundConfig.ImageId, function(text) ApplyBackground(text, nil, nil) end)
+        MakeSlider("Image Transparency (%)", 0, 100, math.floor(BackgroundConfig.Transparency * 100 + 0.5), function(v) ApplyBackground(BackgroundConfig.ImageId, v / 100, nil) end)
+        MakeSlider("Dark Overlay (%)", 0, 100, math.floor(BackgroundConfig.OverlayTransparency * 100 + 0.5), function(v) ApplyBackground(BackgroundConfig.ImageId, nil, v / 100) end)
 
         Section("PROTECTION")
         MakeToggle("Anti-Stuck", State.AntiStuck, function(v) State.AntiStuck = v end)
@@ -1765,24 +1764,32 @@ for i, page in ipairs(pages) do
     tabButtons[i] = button
 end
 
--- Drag
-local dragging, dragStart, startPosition = false
-Header.InputBegan:Connect(function(input)
+-- Drag UI
+local dragging, dragInput, dragStart, startPosition = false, nil, nil, nil
+connect(Header.InputBegan, function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
         dragging = true
+        dragInput = input
         dragStart = input.Position
         startPosition = Main.Position
     end
 end)
 connect(UserInputService.InputChanged, function(input)
-    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
+    if dragging and input == dragInput and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
         local delta = input.Position - dragStart
-        Main.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X, startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+        local s = Scale.Scale > 0 and Scale.Scale or 1
+        Main.Position = UDim2.new(
+            startPosition.X.Scale,
+            startPosition.X.Offset + delta.X / s,
+            startPosition.Y.Scale,
+            startPosition.Y.Offset + delta.Y / s
+        )
     end
 end)
 connect(UserInputService.InputEnded, function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+    if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
         dragging = false
+        dragInput = nil
     end
 end)
 
@@ -1799,11 +1806,11 @@ connect(RunService.Heartbeat, function(dt)
         if Runtime.LastLevel and currentLevel > Runtime.LastLevel and WebhookConfig.NotifyLevelUp then
             QueueWebhookEmbed(
                 "⬆️ Level Up",
-                "Level increased from **" .. tostring(Runtime.LastLevel) .. "** to **" .. tostring(currentLevel) .. "**",
+                nil,
                 0x694BDC,
                 {
-                    { name = "Previous", value = tostring(Runtime.LastLevel), inline = true },
-                    { name = "Current", value = tostring(currentLevel), inline = true },
+                    { name = "Trước", value = tostring(Runtime.LastLevel), inline = true },
+                    { name = "Hiện tại", value = tostring(currentLevel), inline = true },
                 }
             )
         end
@@ -1811,6 +1818,9 @@ connect(RunService.Heartbeat, function(dt)
     end
 
     local text = State.AutoFish and (Runtime.AutoFishPhase .. " | " .. Runtime.LastCastMethod) or "Ready"
+    if State.AutoSell then
+        text = text .. " | Sell: " .. Runtime.LastSellStatus
+    end
     PageHint.Text = text
     if statusDescLabel and statusDescLabel.Parent then
         statusDescLabel.Text = text
@@ -1822,6 +1832,8 @@ local function Cleanup()
     State.AutoFishThread += 1
     State.AutoEquipRod = false
     State.AutoEquipRodThread += 1
+    State.AutoSell = false
+    State.AutoSellThread += 1
     ReleaseCastInput()
     RestoreMinigameSpeed()
     pcall(function() RunService:UnbindFromRenderStep(ReelBindName) end)
