@@ -1,0 +1,491 @@
+--[[
+    CAFE HUB | REDZ-INSPIRED UI + AXONIC FISH WIRING
+    Farm và Settings điều khiển State của script Axonic Fisch.
+    Cần thêm vào script gốc:
+        env.AxonicFischState = State
+        env.AxonicFischRuntime = Runtime
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Env = (type(getgenv) == "function" and getgenv()) or _G
+
+local old = PlayerGui:FindFirstChild("CafeHub_UI")
+if old then old:Destroy() end
+
+local Theme = {
+    Background = Color3.fromRGB(17, 19, 24),
+    Panel = Color3.fromRGB(23, 26, 33),
+    Panel2 = Color3.fromRGB(30, 34, 43),
+    Accent = Color3.fromRGB(105, 75, 220),
+    AccentDark = Color3.fromRGB(76, 54, 165),
+    Text = Color3.fromRGB(245, 245, 250),
+    Muted = Color3.fromRGB(155, 160, 175),
+    Stroke = Color3.fromRGB(53, 57, 70),
+    Green = Color3.fromRGB(75, 190, 125),
+}
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "địt tao đi"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = PlayerGui
+
+local function Corner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 10)
+    c.Parent = parent
+    return c
+end
+
+local function Stroke(parent, color, thickness, transparency)
+    local s = Instance.new("UIStroke")
+    s.Color = color or Theme.Stroke
+    s.Thickness = thickness or 1
+    s.Transparency = transparency or 0
+    s.Parent = parent
+    return s
+end
+
+local function Make(className, properties, parent)
+    local obj = Instance.new(className)
+    for k, v in pairs(properties or {}) do obj[k] = v end
+    obj.Parent = parent
+    return obj
+end
+
+local Main = Make("Frame", {
+    Name = "Main",
+    Size = UDim2.fromOffset(610, 390),
+    Position = UDim2.new(0.5, -305, 0.5, -195),
+    BackgroundColor3 = Theme.Background,
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
+}, ScreenGui)
+Corner(Main, 14)
+Stroke(Main, Theme.Stroke, 1)
+
+local Scale = Instance.new("UIScale")
+Scale.Scale = UserInputService.TouchEnabled and 0.82 or 1
+Scale.Parent = Main
+
+-- Header
+local Header = Make("Frame", {
+    Name = "Header",
+    Size = UDim2.new(1, 0, 0, 58),
+    BackgroundColor3 = Theme.Panel,
+    BorderSizePixel = 0,
+}, Main)
+
+Make("TextLabel", {
+    BackgroundTransparency = 1, Position = UDim2.fromOffset(18, 8),
+    Size = UDim2.fromOffset(190, 25), Font = Enum.Font.GothamBold,
+    Text = "CAFE HUB", TextColor3 = Theme.Text, TextSize = 19,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, Header)
+
+Make("TextLabel", {
+    BackgroundTransparency = 1, Position = UDim2.fromOffset(19, 32),
+    Size = UDim2.fromOffset(220, 16), Font = Enum.Font.Gotham,
+    Text = "REDZ-INSPIRED INTERFACE", TextColor3 = Theme.Muted, TextSize = 9,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, Header)
+
+local Close = Make("TextButton", {
+    Size = UDim2.fromOffset(32, 30), Position = UDim2.new(1, -44, 0, 14),
+    BackgroundColor3 = Theme.Panel2, BorderSizePixel = 0, Text = "×",
+    TextColor3 = Theme.Text, TextSize = 22, Font = Enum.Font.Gotham,
+}, Header)
+Corner(Close, 8)
+
+local Minimize = Make("TextButton", {
+    Size = UDim2.fromOffset(32, 30), Position = UDim2.new(1, -82, 0, 14),
+    BackgroundColor3 = Theme.Panel2, BorderSizePixel = 0, Text = "—",
+    TextColor3 = Theme.Text, TextSize = 18, Font = Enum.Font.Gotham,
+}, Header)
+Corner(Minimize, 8)
+
+-- Sidebar
+local Sidebar = Make("Frame", {
+    Position = UDim2.fromOffset(0, 58),
+    Size = UDim2.new(0, 154, 1, -58),
+    BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+}, Main)
+
+local SidePadding = Instance.new("UIPadding")
+SidePadding.PaddingTop = UDim.new(0, 13)
+SidePadding.PaddingLeft = UDim.new(0, 10)
+SidePadding.PaddingRight = UDim.new(0, 10)
+SidePadding.Parent = Sidebar
+
+local SideList = Instance.new("UIListLayout")
+SideList.Padding = UDim.new(0, 7)
+SideList.SortOrder = Enum.SortOrder.LayoutOrder
+SideList.Parent = Sidebar
+
+-- Content
+local Content = Make("Frame", {
+    Position = UDim2.fromOffset(154, 58),
+    Size = UDim2.new(1, -154, 1, -58),
+    BackgroundColor3 = Theme.Background, BorderSizePixel = 0,
+}, Main)
+
+local PageTitle = Make("TextLabel", {
+    BackgroundTransparency = 1, Position = UDim2.fromOffset(19, 13),
+    Size = UDim2.new(1, -38, 0, 27), Font = Enum.Font.GothamBold,
+    Text = "MAIN", TextColor3 = Theme.Text, TextSize = 17,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, Content)
+
+local PageHint = Make("TextLabel", {
+    BackgroundTransparency = 1, Position = UDim2.fromOffset(20, 39),
+    Size = UDim2.new(1, -40, 0, 18), Font = Enum.Font.Gotham,
+    Text = "", TextColor3 = Theme.Muted, TextSize = 10,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, Content)
+
+local PageHolder = Make("ScrollingFrame", {
+    Position = UDim2.fromOffset(18, 67),
+    Size = UDim2.new(1, -36, 1, -82),
+    BackgroundTransparency = 1, BorderSizePixel = 0,
+    ScrollBarThickness = 3, ScrollBarImageColor3 = Theme.Accent,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, Content)
+
+local PageLayout = Instance.new("UIListLayout")
+PageLayout.Padding = UDim.new(0, 9)
+PageLayout.SortOrder = Enum.SortOrder.LayoutOrder
+PageLayout.Parent = PageHolder
+
+local PagePadding = Instance.new("UIPadding")
+PagePadding.PaddingBottom = UDim.new(0, 8)
+PagePadding.Parent = PageHolder
+
+local function ClearPage()
+    for _, child in ipairs(PageHolder:GetChildren()) do
+        if child:IsA("GuiObject") and child ~= PageLayout and child ~= PagePadding then
+            child:Destroy()
+        end
+    end
+end
+
+local function Section(text)
+    return Make("TextLabel", {
+        BackgroundTransparency = 1, Size = UDim2.new(1, -4, 0, 22),
+        Font = Enum.Font.GothamBold, Text = text,
+        TextColor3 = Theme.Accent, TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, PageHolder)
+end
+
+local function InfoCard(title, description)
+    local card = Make("Frame", {
+        Size = UDim2.new(1, -4, 0, 57),
+        BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+    }, PageHolder)
+    Corner(card, 9)
+    Stroke(card, Theme.Stroke, 1)
+    Make("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 8),
+        Size = UDim2.new(1, -24, 0, 18), Font = Enum.Font.GothamSemibold,
+        Text = title, TextColor3 = Theme.Text, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, card)
+    Make("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 28),
+        Size = UDim2.new(1, -24, 0, 17), Font = Enum.Font.Gotham,
+        Text = description, TextColor3 = Theme.Muted, TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, card)
+    return card
+end
+
+-- ============ COMPONENTS (bản thật, ghi vào State) ============
+
+local function Toggle(title, initial, onChange)
+    local state = initial and true or false
+    local row = Make("Frame", {
+        Size = UDim2.new(1, -4, 0, 48),
+        BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+    }, PageHolder)
+    Corner(row, 9)
+    Stroke(row, Theme.Stroke, 1)
+
+    Make("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 0),
+        Size = UDim2.new(1, -80, 1, 0), Font = Enum.Font.GothamSemibold,
+        Text = title, TextColor3 = Theme.Text, TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+
+    local toggle = Make("TextButton", {
+        Size = UDim2.fromOffset(43, 23),
+        Position = UDim2.new(1, -56, 0.5, -11),
+        BackgroundColor3 = state and Theme.Accent or Theme.Panel2,
+        BorderSizePixel = 0, Text = "", AutoButtonColor = false,
+    }, row)
+    Corner(toggle, 20)
+
+    local knob = Make("Frame", {
+        Size = UDim2.fromOffset(17, 17),
+        Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3),
+        BackgroundColor3 = Theme.Text, BorderSizePixel = 0,
+    }, toggle)
+    Corner(knob, 20)
+
+    toggle.Activated:Connect(function()
+        state = not state
+        TweenService:Create(toggle, TweenInfo.new(0.15), {
+            BackgroundColor3 = state and Theme.Accent or Theme.Panel2
+        }):Play()
+        TweenService:Create(knob, TweenInfo.new(0.15), {
+            Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3)
+        }):Play()
+        if onChange then onChange(state) end
+    end)
+    return row
+end
+
+local function Button(title, onClick)
+    local button = Make("TextButton", {
+        Size = UDim2.new(1, -4, 0, 40),
+        BackgroundColor3 = Theme.AccentDark, BorderSizePixel = 0,
+        Font = Enum.Font.GothamBold, Text = title,
+        TextColor3 = Theme.Text, TextSize = 11,
+    }, PageHolder)
+    Corner(button, 9)
+    button.Activated:Connect(function()
+        if onClick then onClick() end
+    end)
+    return button
+end
+
+local function Dropdown(title, options, current, onSelect)
+    local opened = false
+    local idx = current or 1
+
+    local holder = Make("Frame", {
+        Size = UDim2.new(1, -4, 0, 45),
+        BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+        ClipsDescendants = true,
+    }, PageHolder)
+    Corner(holder, 9)
+    Stroke(holder, Theme.Stroke, 1)
+
+    local top = Make("TextButton", {
+        Size = UDim2.new(1, 0, 0, 45), BackgroundTransparency = 1,
+        Text = title .. "     ▾", Font = Enum.Font.GothamSemibold,
+        TextColor3 = Theme.Text, TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, holder)
+    local pad = Instance.new("UIPadding")
+    pad.PaddingLeft = UDim.new(0, 12)
+    pad.Parent = top
+
+    top.Activated:Connect(function()
+        opened = not opened
+        holder.Size = opened and UDim2.new(1, -4, 0, 45 + #options * 31) or UDim2.new(1, -4, 0, 45)
+        top.Text = title .. (opened and "     ▴" or "     ▾")
+    end)
+
+    for i, option in ipairs(options) do
+        local item = Make("TextButton", {
+            Position = UDim2.fromOffset(0, 45 + (i - 1) * 31),
+            Size = UDim2.new(1, 0, 0, 31),
+            BackgroundColor3 = Theme.Panel2, BorderSizePixel = 0,
+            Text = "     " .. option, TextColor3 = Theme.Muted,
+            TextSize = 10, Font = Enum.Font.Gotham,
+            TextXAlignment = Enum.TextXAlignment.Left,
+        }, holder)
+        item.Activated:Connect(function()
+            idx = i
+            top.Text = title .. "  •  " .. options[idx] .. "     ▾"
+            opened = false
+            holder.Size = UDim2.new(1, -4, 0, 45)
+            if onSelect then onSelect(options[idx], i) end
+        end)
+    end
+end
+
+local function Slider(title, min, max, value, onChange)
+    local holder = Make("Frame", {
+        Size = UDim2.new(1, -4, 0, 62),
+        BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+    }, PageHolder)
+    Corner(holder, 9)
+    Stroke(holder, Theme.Stroke, 1)
+
+    local label = Make("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 7),
+        Size = UDim2.new(1, -24, 0, 18), Font = Enum.Font.GothamSemibold,
+        Text = title .. "  •  " .. value, TextColor3 = Theme.Text, TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, holder)
+
+    local bar = Make("Frame", {
+        Position = UDim2.fromOffset(12, 37),
+        Size = UDim2.new(1, -24, 0, 6),
+        BackgroundColor3 = Theme.Panel2, BorderSizePixel = 0,
+    }, holder)
+    Corner(bar, 10)
+
+    local fill = Make("Frame", {
+        Size = UDim2.new((value - min) / (max - min), 0, 1, 0),
+        BackgroundColor3 = Theme.Accent, BorderSizePixel = 0,
+    }, bar)
+    Corner(fill, 10)
+
+    local hit = Make("TextButton", {
+        Size = UDim2.new(1, 0, 0, 24), Position = UDim2.fromOffset(0, -9),
+        BackgroundTransparency = 1, Text = "",
+    }, bar)
+
+    local function setFromX(x)
+        local pct = math.clamp((x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+        local v = math.floor(min + pct * (max - min) + 0.5)
+        fill.Size = UDim2.new(pct, 0, 1, 0)
+        label.Text = title .. "  •  " .. v
+        if onChange then onChange(v) end
+    end
+
+    hit.Activated:Connect(function()
+        setFromX(UserInputService:GetMouseLocation().X)
+    end)
+    hit.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch then
+            setFromX(input.Position.X)
+        end
+    end)
+end
+
+-- ============ PAGES ============
+
+local pages = {
+    {name = "⌂  Main", title = "MAIN"},
+    {name = "⚔  Farm", title = "FARM"},
+    {name = "✦  PvP", title = "PVP"},
+    {name = "⚑  Quest", title = "QUEST"},
+    {name = "◈  Sea", title = "SEA"},
+    {name = "◇  Shop", title = "SHOP"},
+    {name = "⚙  Settings", title = "SETTINGS"},
+}
+
+local function BuildPage(index)
+    ClearPage()
+    local page = pages[index]
+    PageTitle.Text = page.title
+    PageHint.Text = "Giao diện mẫu — các nút chỉ minh họa UI"
+
+    if index == 1 then
+        Section("WELCOME")
+        InfoCard("Welcome to Cafe Hub", "Redz-inspired clean interface")
+        InfoCard("Status", "UI loaded successfully")
+    elseif index == 2 then
+        Section("FARMING")
+        Toggle("Auto Fish", Env.AxonicFischState and Env.AxonicFischState.AutoFish, function(v)
+            if Env.AxonicFischState then Env.AxonicFischState.AutoFish = v end
+        end)
+        Slider("Cast Power", 10, 100, Env.AxonicFischState and Env.AxonicFischState.CastPower or 85, function(v)
+            if Env.AxonicFischState then Env.AxonicFischState.CastPower = v end
+        end)
+        Dropdown("Catch Speed", {"Adaptive", "Fast"},
+            Env.AxonicFischState and Env.AxonicFischState.CatchSpeed == "Fast" and 2 or 1,
+            function(name)
+                if Env.AxonicFischState then Env.AxonicFischState.CatchSpeed = name end
+            end)
+        Toggle("Auto Equip Rod", Env.AxonicFischState and Env.AxonicFischState.AutoEquipRod, function(v)
+            if Env.AxonicFischState then Env.AxonicFischState.AutoEquipRod = v end
+        end)
+    elseif index == 7 then
+        Section("INTERFACE")
+        Toggle("Anti Stuck", Env.AxonicFischState and Env.AxonicFischState.AntiStuck, function(v)
+            if Env.AxonicFischState then Env.AxonicFischState.AntiStuck = v end
+        end)
+        Slider("Anti Stuck Seconds", 5, 60, Env.AxonicFischState and Env.AxonicFischState.AntiStuckSeconds or 18, function(v)
+            if Env.AxonicFischState then Env.AxonicFischState.AntiStuckSeconds = v end
+        end)
+    else
+        Section(" " .. page.title .. " OPTIONS")
+        InfoCard("Coming soon", "This tab is an empty UI placeholder")
+    end
+end
+
+local selectedTab
+local tabButtons = {}
+
+local function SelectPage(index)
+    if selectedTab == index then return end
+    selectedTab = index
+    for i, button in ipairs(tabButtons) do
+        local active = i == index
+        button.BackgroundColor3 = active and Theme.AccentDark or Theme.Panel
+        button.TextColor3 = active and Theme.Text or Theme.Muted
+    end
+    BuildPage(index)
+end
+
+for i, page in ipairs(pages) do
+    local button = Make("TextButton", {
+        Name = "Tab_" .. i,
+        Size = UDim2.new(1, 0, 0, 37),
+        BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+        Font = Enum.Font.GothamSemibold, Text = page.name,
+        TextColor3 = Theme.Muted, TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        AutoButtonColor = false, LayoutOrder = i,
+    }, Sidebar)
+    Corner(button, 8)
+    local padding = Instance.new("UIPadding")
+    padding.PaddingLeft = UDim.new(0, 11)
+    padding.Parent = button
+    button.Activated:Connect(function() SelectPage(i) end)
+    tabButtons[i] = button
+end
+
+-- Drag
+local dragging, dragStart, startPosition
+Header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPosition = Main.Position
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        Main.Position = UDim2.new(
+            startPosition.X.Scale, startPosition.X.Offset + delta.X,
+            startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+
+local minimized = false
+Minimize.Activated:Connect(function()
+    minimized = not minimized
+    Sidebar.Visible = not minimized
+    Content.Visible = not minimized
+    Main.Size = minimized and UDim2.fromOffset(220, 58) or UDim2.fromOffset(610, 390)
+    Minimize.Text = minimized and "+" or "—"
+end)
+
+Close.Activated:Connect(function()
+    ScreenGui:Destroy()
+end)
+
+SelectPage(1)
